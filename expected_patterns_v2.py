@@ -114,7 +114,8 @@ DEFAULT_COLUMN_MAP = {
     "pa_no": "EVENT_PA_NO",     # prior authorization number on the claim (same column the NEMT notebook detects)
     "billed": "BILL_AMT",       # kept for reference only; no rule or measure uses it unless PA_CONFIG["price_basis"] says so
     "altcs": None,              # optional: column that is true/Y for ALTCS members (changes the equipment PA threshold)
-    "ihs_638": None,            # optional: column that is true/Y when the provider is IHS or a 638 facility (FFS PA exempt)
+    "ihs_638": "ihs_provider",  # 'Y' when the provider is IHS (FFS PA exempt). If 638 tribal facilities are not flagged
+                                # here too, they can still appear in PA findings
 }
 
 # Prior authorization (AHCCCS FFS Ch. 13 p.7; FFS PA requirements page).
@@ -161,9 +162,20 @@ CATEGORIES = {
         "rarity_contexts": [("proc", "mod_key"), ("proc", "dx3"), ("proc", "age_band")],
         "noc_class": None, "history_categories": [], "enabled": False,
     },
-    "NEMT": {
-        "source": None, "filter_sql": None,
-        "column_map": {"mods": ["PROC_MOD_1", "PROC_MOD_2", "PROC_MOD_3", "PROC_MOD_4"], "dx": ["DIAG_CD_1"], "claim_id": "claim_id"},
+    # NEMT runs as two populations: IHS and non-IHS transport follow different rules, so they are not peers.
+    "NEMT_NOT_IHS": {
+        "source": "main.prod_input.all_paid_services",
+        "filter_sql": "upper(trim(COS_DESC)) = 'NON-EMERGENCY TRANSPORTATION' "
+                      "AND coalesce(upper(trim(ihs_provider)), '') <> 'Y'",
+        "column_map": {"mods": ["PROC_MOD_1", "PROC_MOD_2", "PROC_MOD_3", "PROC_MOD_4"], "dx": ["DIAG_CD_1"], "claim_id": "CLAIM_ID"},
+        "rules": None,
+        "rarity_contexts": [("proc", "mod_key"), ("proc", "age_band")],
+        "noc_class": None, "history_categories": [], "enabled": False,
+    },
+    "NEMT_IHS": {
+        "source": "main.prod_input.all_paid_services",
+        "filter_sql": "upper(trim(COS_DESC)) = 'NON-EMERGENCY TRANSPORTATION' AND upper(trim(ihs_provider)) = 'Y'",
+        "column_map": {"mods": ["PROC_MOD_1", "PROC_MOD_2", "PROC_MOD_3", "PROC_MOD_4"], "dx": ["DIAG_CD_1"], "claim_id": "CLAIM_ID"},
         "rules": None,
         "rarity_contexts": [("proc", "mod_key"), ("proc", "age_band")],
         "noc_class": None, "history_categories": [], "enabled": False,
@@ -1406,6 +1418,7 @@ def run_all(categories=None):
 # COMMAND ----------
 
 CRITICAL_COLUMNS = ["line_id", "member_id", "dos", "proc", "prov_id", "paid", "mods"]
+CATEGORY_CHECK_COL = "COS_DESC"   # printed per category, so a missing or wrong filter shows up as mixed categories
 
 
 def preflight(categories=None):
@@ -1433,6 +1446,10 @@ def preflight(categories=None):
             continue
         L = standardize(raw, cfg.get("column_map"), name)
         n_raw = raw.count()
+        if CATEGORY_CHECK_COL in cols:
+            cos = raw.groupBy(CATEGORY_CHECK_COL).count().orderBy(F.col("count").desc()).limit(8).collect()
+            print(f"  {CATEGORY_CHECK_COL} in this category: " + "; ".join(f"{r[0]} {r['count']:,}" for r in cos)
+                  + ("" if len(cos) == 1 else "   <- more than one value: check filter_sql"))
         st = L.agg(F.count("*").alias("n"), F.min("dos").alias("d0"), F.max("dos").alias("d1"),
                    F.countDistinct("prov_id").alias("provs"), F.countDistinct("member_id").alias("members"),
                    F.sum("paid").alias("paid"), F.avg(F.col("has_pa").cast("double")).alias("pa_share"),
