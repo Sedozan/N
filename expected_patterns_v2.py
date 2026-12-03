@@ -53,7 +53,8 @@ except NameError:
 RUN_ID = datetime.now().strftime("%Y%m%d_%H%M%S")
 
 # Where to write results. None: keep the DataFrames in memory and display summaries only.
-OUTPUT_SCHEMA = None            # e.g. "main.fwa_sandbox"
+OUTPUT_SCHEMA = None            # set to a schema you can create tables in, e.g. "main.fwa_sandbox"; None keeps results in memory only
+WRITE_MODE = "overwrite"        # "append" keeps every run (each row carries run_id); "overwrite" keeps only the latest
 OUTPUT_PREFIX = "ep2_"
 
 # Peer rule used across the project (v10.4): providers with at least 20 paid lines form the peer group.
@@ -1368,7 +1369,7 @@ def write_outputs(results):
             if df is None:
                 continue
             (df.withColumn("run_id", F.lit(RUN_ID)).withColumn("category", F.lit(cat))
-             .write.mode("overwrite").option("overwriteSchema", "true")
+             .write.mode(WRITE_MODE).option("overwriteSchema" if WRITE_MODE == "overwrite" else "mergeSchema", "true")
              .saveAsTable(f"{OUTPUT_SCHEMA}.{OUTPUT_PREFIX}{cat.lower()}_{key}"))
     rules_df, classes_df = registry_frames()
     rules_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{OUTPUT_SCHEMA}.{OUTPUT_PREFIX}registry_rules")
@@ -1395,7 +1396,75 @@ def run_all(categories=None):
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## 8. Pre-flight check
+# MAGIC
+# MAGIC A mapped column that does not exist becomes null without an error (an empty modifier list, for example, would make
+# MAGIC every equipment line look like it has no modifier). This cell lists every mapping, stops the run if a critical
+# MAGIC column is missing, and prints the facts you need to confirm settings: ENC_CLM_IND values, PA coverage, top modifiers.
+
+# COMMAND ----------
+
+CRITICAL_COLUMNS = ["line_id", "member_id", "dos", "proc", "prov_id", "paid", "mods"]
+
+
+def preflight(categories=None):
+    categories = categories or CATEGORIES
+    ok = True
+    for name, cfg in categories.items():
+        if not cfg.get("enabled"):
+            continue
+        print(f"===== {name} =====")
+        raw = load_source(cfg["source"], cfg.get("filter_sql"))
+        if raw is None:
+            print("  no source configured"); ok = False; continue
+        cmap = {**DEFAULT_COLUMN_MAP, **(cfg.get("column_map") or {})}
+        cols = set(raw.columns)
+        for k, v in cmap.items():
+            names = [x for x in (v if isinstance(v, list) else [v]) if x]
+            if not names:
+                print(f"  {k:10s} (not mapped)")
+                continue
+            missing = [x for x in names if x not in cols]
+            print(f"  {k:10s} {', '.join(names):45s} {'ok' if not missing else 'MISSING: ' + ', '.join(missing)}")
+            if missing and k in CRITICAL_COLUMNS:
+                ok = False
+        if not ok:
+            continue
+        L = standardize(raw, cfg.get("column_map"), name)
+        n_raw = raw.count()
+        st = L.agg(F.count("*").alias("n"), F.min("dos").alias("d0"), F.max("dos").alias("d1"),
+                   F.countDistinct("prov_id").alias("provs"), F.countDistinct("member_id").alias("members"),
+                   F.sum("paid").alias("paid"), F.avg(F.col("has_pa").cast("double")).alias("pa_share"),
+                   F.avg((F.size("mod_set") == 0).cast("double")).alias("no_mod_share"),
+                   F.avg(F.col("age").isNull().cast("double")).alias("no_age_share")).first()
+        print(f"  lines {st['n']:,} of {n_raw:,} kept (dropped: no line id, code or parseable service date)")
+        print(f"  service dates {st['d0']} to {st['d1']}; providers {st['provs']:,}; members {st['members']:,}; paid ${st['paid']:,.0f}")
+        print(f"  lines with a PA number {st['pa_share']:.1%}; lines with no modifier {st['no_mod_share']:.1%}; "
+              f"lines with no age {st['no_age_share']:.1%}")
+        if st["n"] < 0.95 * n_raw:
+            print("  WARNING: more than 5% of lines dropped; check the service date format")
+        enc = L.groupBy("enc_ind").agg(F.count("*").alias("lines"), F.avg(F.col("has_pa").cast("double")).alias("pa")).collect()
+        print("  ENC_CLM_IND values (PA rules test " + str(PA_CONFIG["apply_to_enc"]) + "): " +
+              "; ".join(f"{r['enc_ind']}: {r['lines']:,} lines, {r['pa']:.0%} with PA" for r in enc))
+        top = (L.select(F.explode("mod_set").alias("m")).groupBy("m").count().orderBy(F.col("count").desc()).limit(12).collect())
+        print("  top modifiers: " + ", ".join(f"{r['m']} {r['count']:,}" for r in top))
+    for sname, scfg in STAYS.items():
+        if scfg.get("source") is None:
+            print(f"[stay {sname}] not configured: rules that use it are skipped")
+            continue
+        days = stay_days(sname)
+        print(f"[stay {sname}] {days.count():,} interior member days")
+    for rname, rcfg in REFERENCES.items():
+        print(f"[reference {rname}] {'configured' if rcfg.get('source') is not None else 'not configured: its rule is skipped'}")
+    print("PRE-FLIGHT " + ("PASSED" if ok else "FAILED: fix the MISSING critical columns above"))
+    return ok
+
+# COMMAND ----------
+
 if globals().get("RUN_PIPELINE", True):
+    if not preflight():
+        raise RuntimeError("Pre-flight failed; see the column report above")
     RESULTS = run_all()
     for cat, res in RESULTS.items():
         if res is None:
