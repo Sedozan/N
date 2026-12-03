@@ -1,33 +1,53 @@
-# COMMAND ----------
-# Export results to CSV
-import os
-
-# A Unity Catalog Volume is best. Your 2025 folder also works for small files:
-# EXPORT_DIR = f"/Workspace/Users/{ROOT}/Projects/Dme_Analysis/data/expected_patterns"
-EXPORT_DIR = "/Volumes/<catalog>/<schema>/<volume>/expected_patterns"
+SELECT CAST(CLM_TYP AS STRING) AS clm_typ, CLM_TYP_DESC, ENC_CLM_IND, count(*) AS rows_
+FROM main.prod_input.all_data_C_A
+GROUP BY 1, 2, 3 ORDER BY rows_ DESC
 
 
-def save_csv(df, name, max_rows_pandas=1_000_000):
-    n = df.count()
-    path = f"{EXPORT_DIR}/{name}.csv"
-    if n <= max_rows_pandas:
-        # small enough: one clean file through pandas
-        os.makedirs(EXPORT_DIR, exist_ok=True)
-        df.toPandas().to_csv(path, index=False)
-    else:
-        # large: Spark writes one part file, which is renamed to a clean name (Volumes only)
-        tmp = f"{EXPORT_DIR}/_tmp_{name}"
-        df.coalesce(1).write.mode("overwrite").option("header", True).csv(tmp)
-        part = [f.path for f in dbutils.fs.ls(tmp) if f.name.startswith("part-")][0]
-        dbutils.fs.cp(part, path)
-        dbutils.fs.rm(tmp, recurse=True)
-    print(f"{name}: {n:,} rows saved to {path}")
+WITH crns AS (SELECT DISTINCT trim(CRN) AS crn FROM main.prod_input.pa_case_event_activity
+              WHERE nullif(trim(CRN), '') IS NOT NULL),
+l AS (
+  SELECT trim(CAST(ClaimID AS STRING)) AS claim_id, claim_on_case_details AS on_case,
+         CASE WHEN trim(CAST(EVENT_PA_NO AS STRING)) IN ('', '-1') OR trim(CAST(EVENT_PA_NO AS STRING)) RLIKE '^0+$'
+              THEN NULL ELSE trim(CAST(EVENT_PA_NO AS STRING)) END AS pa_no
+  FROM main.prod_input.all_data_C_A
+  WHERE CAST(CLM_TYP AS STRING) = 'F' AND CAST(FORM_TYP AS STRING) = 'A'
+    AND to_date(Svc_Begin_Dt) >= DATE'2025-01-01' AND CAST(PMT_AMT AS DOUBLE) > 0)
+SELECT right(l.claim_id, 1) AS last_char, l.on_case, l.pa_no IS NOT NULL AS number_on_line, count(*) AS lines,
+       round(avg(CASE WHEN c.crn IS NOT NULL THEN 1 ELSE 0 END), 4) AS share_first15_in_pa_table
+FROM l LEFT JOIN crns c ON c.crn = left(l.claim_id, 15)
+GROUP BY 1, 2, 3 ORDER BY lines DESC
 
 
 
 
-save_csv(RESULTS["DME"]["line_hits"], "expected_patterns_dme_line_hits")
-save_csv(RESULTS["DME"]["rule_guard"], "expected_patterns_dme_rule_guard")                
+WITH pa_line AS (
+  SELECT trim(ACTVTY_PA_NO) AS pa_no, trim(ACTVTY_LN_NO) AS ln, upper(trim(ACTVTY_PROC_CD)) AS code,
+         max(CASE WHEN ACTVTY_STA = 'A' THEN ACTVTY_UNITS_ALLOW END) AS units_a,
+         max(CASE WHEN ACTVTY_STA IN ('A', 'R') THEN ACTVTY_UNITS_ALLOW END) AS units_ar,
+         min(EVENT_BEG_DAT) AS auth_from, max(EVENT_END_DAT) AS auth_to
+  FROM main.prod_input.pa_case_event_activity GROUP BY 1, 2, 3),
+auth AS (
+  SELECT pa_no, code, coalesce(sum(units_a), 0) AS units_a, coalesce(sum(units_ar), 0) AS units_ar,
+         min(auth_from) AS auth_from, max(auth_to) AS auth_to
+  FROM pa_line GROUP BY 1, 2),
+billed AS (
+  SELECT trim(CAST(EVENT_PA_NO AS STRING)) AS pa_no, upper(trim(CAST(PROC_CD AS STRING))) AS code,
+         sum(CAST(QUANTITY_PAID AS DOUBLE)) AS units_paid, sum(CAST(PMT_AMT AS DOUBLE)) AS paid,
+         min(to_date(Svc_Begin_Dt)) AS first_dos, max(coalesce(to_date(Svc_End_Dt), to_date(Svc_Begin_Dt))) AS last_dos,
+         max(trim(CAST(BProv_ID AS STRING))) AS bprov
+  FROM main.prod_input.all_data_C_A
+  WHERE CAST(CLM_TYP AS STRING) = 'F' AND CAST(FORM_TYP AS STRING) = 'A'
+    AND to_date(Svc_Begin_Dt) >= DATE'2025-01-01' AND trim(CAST(EVENT_PA_NO AS STRING)) RLIKE '[1-9]'
+  GROUP BY 1, 2)
+SELECT b.code, count(*) AS pairs,
+       sum(CASE WHEN b.units_paid > a.units_a THEN 1 ELSE 0 END) AS over_approved,
+       sum(CASE WHEN b.units_paid > a.units_ar THEN 1 ELSE 0 END) AS over_if_r_counts,
+       sum(CASE WHEN b.units_paid > a.units_a THEN b.units_paid - a.units_a ELSE 0 END) AS units_over,
+       round(sum(CASE WHEN b.units_paid > a.units_a
+                      THEN b.paid * (b.units_paid - a.units_a) / b.units_paid ELSE 0 END), 0) AS paid_above_approved,
+       count(DISTINCT CASE WHEN b.units_paid > a.units_a THEN b.bprov END) AS providers_over,
+       sum(CASE WHEN b.first_dos < a.auth_from OR b.last_dos > a.auth_to THEN 1 ELSE 0 END) AS outside_dates
+FROM billed b JOIN auth a ON a.pa_no = b.pa_no AND a.code = b.code
+GROUP BY 1 HAVING over_approved > 0 OR outside_dates > 0
+ORDER BY paid_above_approved DESC LIMIT 25
 
-for t in ["expected_patterns_dme_line_hits", "expected_patterns_dme_rule_guard"]:
-    save_csv(spark.table(f"{OUTPUT_SCHEMA}.{t}"), t)
