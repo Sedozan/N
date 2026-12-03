@@ -1,2 +1,35 @@
-cols = spark.table("main.prod_input.all_paid_services").columns
-[c for c in cols if any(k in c.upper() for k in ["CLM", "CLAIM", "TCN", "ICN"])]
+-- 1. Do the repeats of one authorization line disagree?
+WITH r AS (
+  SELECT trim(CAST(ACTVTY_PA_NO AS STRING)) AS pa, trim(CAST(ACTVTY_LN_NO AS STRING)) AS ln,
+         upper(trim(ACTVTY_PROC_CD)) AS code, CAST(ACTVTY_UNITS_ALLOW AS DOUBLE) AS units,
+         coalesce(upper(trim(ACTVTY_STA)), '-') AS sta, concat_ws('|', EVENT_BEG_DAT, EVENT_END_DAT) AS span,
+         concat_ws('|', trim(PRI_AHCCCS_ID), trim(PR_ID)) AS who, coalesce(trim(CRN), '(none)') AS crn
+  FROM main.prod_input.pa_case_event_activity
+  WHERE nullif(trim(CAST(ACTVTY_PA_NO AS STRING)), '') IS NOT NULL),
+l AS (
+  SELECT pa, ln, count(*) AS rows_, count(DISTINCT crn) AS crns, count(DISTINCT code) AS codes,
+         count(DISTINCT units) AS unit_values, count(DISTINCT sta) AS statuses, count(DISTINCT span) AS spans,
+         count(DISTINCT who) AS whos, array_join(array_sort(collect_set(sta)), '') AS status_set
+  FROM r GROUP BY pa, ln)
+SELECT status_set, count(*) AS pa_lines, sum(rows_) AS rows_,
+       count_if(rows_ > crns) AS repeated_within_one_claim, count_if(codes > 1) AS conflicting_code,
+       count_if(unit_values > 1) AS conflicting_units, count_if(spans > 1) AS conflicting_dates,
+       count_if(whos > 1) AS conflicting_member_or_provider
+FROM l GROUP BY status_set ORDER BY pa_lines DESC
+
+
+
+
+-- 2. Is the same approval entered twice?
+WITH a AS (
+  SELECT DISTINCT trim(CAST(ACTVTY_PA_NO AS STRING)) AS pa, trim(CAST(ACTVTY_LN_NO AS STRING)) AS ln,
+         upper(trim(ACTVTY_PROC_CD)) AS code, CAST(ACTVTY_UNITS_ALLOW AS DOUBLE) AS units,
+         EVENT_BEG_DAT AS beg, EVENT_END_DAT AS fin, trim(PRI_AHCCCS_ID) AS member, trim(PR_ID) AS prov
+  FROM main.prod_input.pa_case_event_activity WHERE upper(trim(ACTVTY_STA)) = 'A')
+SELECT (SELECT count(*) FROM (SELECT pa, code, units, beg, fin FROM a GROUP BY 1, 2, 3, 4, 5
+                              HAVING count(DISTINCT ln) > 1)) AS same_line_twice_in_one_pa,
+       (SELECT count(*) FROM (SELECT member, prov, code, units, beg, fin FROM a GROUP BY 1, 2, 3, 4, 5, 6
+                              HAVING count(DISTINCT pa) > 1)) AS same_approval_under_2plus_numbers,
+       (SELECT count(DISTINCT pa, ln) FROM a) AS approved_lines
+
+
