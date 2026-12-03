@@ -1533,6 +1533,8 @@ def preflight(categories=None):
     print("PRE-FLIGHT " + ("PASSED" if ok else "FAILED: see the STOP or MISSING lines above"))
     return ok
 
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 9. CSV export
 # MAGIC
