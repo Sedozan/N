@@ -1,0 +1,33 @@
+# COMMAND ----------
+# Export results to CSV
+import os
+
+# A Unity Catalog Volume is best. Your 2025 folder also works for small files:
+# EXPORT_DIR = f"/Workspace/Users/{ROOT}/Projects/Dme_Analysis/data/expected_patterns"
+EXPORT_DIR = "/Volumes/<catalog>/<schema>/<volume>/expected_patterns"
+
+
+def save_csv(df, name, max_rows_pandas=1_000_000):
+    n = df.count()
+    path = f"{EXPORT_DIR}/{name}.csv"
+    if n <= max_rows_pandas:
+        # small enough: one clean file through pandas
+        os.makedirs(EXPORT_DIR, exist_ok=True)
+        df.toPandas().to_csv(path, index=False)
+    else:
+        # large: Spark writes one part file, which is renamed to a clean name (Volumes only)
+        tmp = f"{EXPORT_DIR}/_tmp_{name}"
+        df.coalesce(1).write.mode("overwrite").option("header", True).csv(tmp)
+        part = [f.path for f in dbutils.fs.ls(tmp) if f.name.startswith("part-")][0]
+        dbutils.fs.cp(part, path)
+        dbutils.fs.rm(tmp, recurse=True)
+    print(f"{name}: {n:,} rows saved to {path}")
+
+
+
+
+save_csv(RESULTS["DME"]["line_hits"], "expected_patterns_dme_line_hits")
+save_csv(RESULTS["DME"]["rule_guard"], "expected_patterns_dme_rule_guard")                
+
+for t in ["expected_patterns_dme_line_hits", "expected_patterns_dme_rule_guard"]:
+    save_csv(spark.table(f"{OUTPUT_SCHEMA}.{t}"), t)
