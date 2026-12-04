@@ -1,20 +1,15 @@
-Plan for Dec 2026. Subject to change by (James, Andy, Hailey)
+Hey Matt, thanks for reaching out! I’m actually feeling really good about it and looking forward to what’s next.
 
-	•	Go into sys_id via remote desktop and unschedule the monitoring jobs for Classic and SPL
-	•	Not done. Domino was down when I tried on 11/24. (confirm)
-	•	Set up weekly scoring for Classic SPL (Done)
-	•	Runs weekly in DATA. The gate failed Thursday 12/3 at 1:27 AM; the cause is in Monitor hub. (add cause)
-	•	The pipelines, notebooks and schedules are under my account. James needs to take them over and re-save the schedules before my last day, or they stop running.
-	•	Failure alerts are set in the Schedule panel, so they don't depend on my Outlook connection.
-	•	Enable Jenkins in f_ltv-helper (B-3074677)
-	•	Not started. Needs Nick. Check with James and Stephanie that all updates are merged, then push a release candidate tag and a release tag to Artifactory.
-	•	Refactor validation notebook in Fabric (B-3074926)
-	•	Not started. Yinan wants a recommendation on how much to automate without adding bugs.
-	•	Rewrite scheduling logic for v11.0.0 (B-3093578)
-	•	Blocked until Nick's SPLASH work is ready and Hailey agrees with the model. The change is replacing the copy job check in classic_spl_check_source_fresh with a SPLASH check. James decides who takes it.
-	•	Debug SPL monitoring (B-3085767)
-	•	James decides who takes it. Known issue: the drift check includes date_ym and release_day, which always show as drift.
-	•	Improvement of email sent from monitoring pipeline (B-3101203)
-	•	Goal is an email after each monitoring run with tables like the old Domino email (check marks per row). Yinan said nice to have.
-	•	Draft notebook nb_monitoring_email_body builds the tables. Not added to the real pipeline.
-	•	Blocked on which account sends the email. The Outlook step can't run on someone else's personal connection, so it needs a team mailbox or FID (ask Stephen).
+I also want to thank you for everything I learned from you during our time working together, whether it was data science, storytelling or just how to approach certain problems. I really appreciated working with you.
+
+Would love for us to stay in touch. My personal email is …@gmail.com and my number is ….
+
+
+
+
+
+Hey [Name], not sure if you’ve heard yet, but I was impacted by the layoffs. You know where my head was and that I was planning on leaving early next year anyway, so the timing couldn’t have been better! I’m actually very excited about what’s next.
+
+I also want to take this opportunity to thank you for all the advice and guidance you’ve given me over the years. You’ve become more of a mentor to me than just someone I worked for, and I hope you know how much I appreciate that.
+
+I would really love for us to stay in touch. My personal email is …@gmail.com and my number is ….
