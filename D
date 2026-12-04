@@ -1,35 +1,20 @@
--- 1. Do the repeats of one authorization line disagree?
-WITH r AS (
-  SELECT trim(CAST(ACTVTY_PA_NO AS STRING)) AS pa, trim(CAST(ACTVTY_LN_NO AS STRING)) AS ln,
-         upper(trim(ACTVTY_PROC_CD)) AS code, CAST(ACTVTY_UNITS_ALLOW AS DOUBLE) AS units,
-         coalesce(upper(trim(ACTVTY_STA)), '-') AS sta, concat_ws('|', EVENT_BEG_DAT, EVENT_END_DAT) AS span,
-         concat_ws('|', trim(PRI_AHCCCS_ID), trim(PR_ID)) AS who, coalesce(trim(CRN), '(none)') AS crn
-  FROM main.prod_input.pa_case_event_activity
-  WHERE nullif(trim(CAST(ACTVTY_PA_NO AS STRING)), '') IS NOT NULL),
-l AS (
-  SELECT pa, ln, count(*) AS rows_, count(DISTINCT crn) AS crns, count(DISTINCT code) AS codes,
-         count(DISTINCT units) AS unit_values, count(DISTINCT sta) AS statuses, count(DISTINCT span) AS spans,
-         count(DISTINCT who) AS whos, array_join(array_sort(collect_set(sta)), '') AS status_set
-  FROM r GROUP BY pa, ln)
-SELECT status_set, count(*) AS pa_lines, sum(rows_) AS rows_,
-       count_if(rows_ > crns) AS repeated_within_one_claim, count_if(codes > 1) AS conflicting_code,
-       count_if(unit_values > 1) AS conflicting_units, count_if(spans > 1) AS conflicting_dates,
-       count_if(whos > 1) AS conflicting_member_or_provider
-FROM l GROUP BY status_set ORDER BY pa_lines DESC
+Plan for Dec 2026. Subject to change by (James, Andy, Hailey)
 
-
-
-
--- 2. Is the same approval entered twice?
-WITH a AS (
-  SELECT DISTINCT trim(CAST(ACTVTY_PA_NO AS STRING)) AS pa, trim(CAST(ACTVTY_LN_NO AS STRING)) AS ln,
-         upper(trim(ACTVTY_PROC_CD)) AS code, CAST(ACTVTY_UNITS_ALLOW AS DOUBLE) AS units,
-         EVENT_BEG_DAT AS beg, EVENT_END_DAT AS fin, trim(PRI_AHCCCS_ID) AS member, trim(PR_ID) AS prov
-  FROM main.prod_input.pa_case_event_activity WHERE upper(trim(ACTVTY_STA)) = 'A')
-SELECT (SELECT count(*) FROM (SELECT pa, code, units, beg, fin FROM a GROUP BY 1, 2, 3, 4, 5
-                              HAVING count(DISTINCT ln) > 1)) AS same_line_twice_in_one_pa,
-       (SELECT count(*) FROM (SELECT member, prov, code, units, beg, fin FROM a GROUP BY 1, 2, 3, 4, 5, 6
-                              HAVING count(DISTINCT pa) > 1)) AS same_approval_under_2plus_numbers,
-       (SELECT count(DISTINCT pa, ln) FROM a) AS approved_lines
-
-
+	•	Go into sys_id via remote desktop and unschedule the monitoring jobs for Classic and SPL
+	•	Not done. Domino was down when I tried on 11/24. (confirm)
+	•	Set up weekly scoring for Classic SPL (Done)
+	•	Runs weekly in DATA. The gate failed Thursday 12/3 at 1:27 AM; the cause is in Monitor hub. (add cause)
+	•	The pipelines, notebooks and schedules are under my account. James needs to take them over and re-save the schedules before my last day, or they stop running.
+	•	Failure alerts are set in the Schedule panel, so they don't depend on my Outlook connection.
+	•	Enable Jenkins in f_ltv-helper (B-3074677)
+	•	Not started. Needs Nick. Check with James and Stephanie that all updates are merged, then push a release candidate tag and a release tag to Artifactory.
+	•	Refactor validation notebook in Fabric (B-3074926)
+	•	Not started. Yinan wants a recommendation on how much to automate without adding bugs.
+	•	Rewrite scheduling logic for v11.0.0 (B-3093578)
+	•	Blocked until Nick's SPLASH work is ready and Hailey agrees with the model. The change is replacing the copy job check in classic_spl_check_source_fresh with a SPLASH check. James decides who takes it.
+	•	Debug SPL monitoring (B-3085767)
+	•	James decides who takes it. Known issue: the drift check includes date_ym and release_day, which always show as drift.
+	•	Improvement of email sent from monitoring pipeline (B-3101203)
+	•	Goal is an email after each monitoring run with tables like the old Domino email (check marks per row). Yinan said nice to have.
+	•	Draft notebook nb_monitoring_email_body builds the tables. Not added to the real pipeline.
+	•	Blocked on which account sends the email. The Outlook step can't run on someone else's personal connection, so it needs a team mailbox or FID (ask Stephen).
