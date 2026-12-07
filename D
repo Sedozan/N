@@ -1,15 +1,50 @@
-Hey Matt, thanks for reaching out! I’m actually feeling really good about it and looking forward to what’s next.
-
-I also want to thank you for everything I learned from you during our time working together, whether it was data science, storytelling or just how to approach certain problems. I really appreciated working with you.
-
-Would love for us to stay in touch. My personal email is …@gmail.com and my number is ….
-
-
-
+-- Q1: is there an allowed/paid units column, a claim status, or an original-claim link?
+SELECT column_name, data_type
+FROM main.information_schema.columns
+WHERE table_schema = 'prod_input' AND table_name = 'all_data_c_a'
+  AND lower(column_name) RLIKE 'unit|qty|quant|allow|bill|chrg|charge|sta|void|adj|orig|repl|freq|icn|ref|seq'
+ORDER BY 1
 
 
-Hey [Name], not sure if you’ve heard yet, but I was impacted by the layoffs. You know where my head was and that I was planning on leaving early next year anyway, so the timing couldn’t have been better! I’m actually very excited about what’s next.
+-- Q2: does the PA unit price explain payment, by code?
+WITH pa AS (
+  SELECT trim(ACTVTY_PA_NO) AS pa, trim(ACTVTY_PROC_CD) AS code,
+         max(try_cast(ACTVTY_UNIT_PRICE AS DOUBLE)) AS price,
+         max(try_cast(ACTVTY_UNITS_ALLOW AS DOUBLE)) AS approved
+  FROM main.prod_input.pa_case_event_activity
+  WHERE upper(trim(ACTVTY_STA)) = 'A'
+  GROUP BY 1, 2),
+cl AS (
+  SELECT ClaimID, LN_NO, trim(PROC_CD) AS code, trim(CAST(EVENT_PA_NO AS STRING)) AS pa,
+         sum(QUANTITY_PAID) AS units, sum(PMT_AMT) AS paid
+  FROM main.prod_input.all_data_C_A
+  WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
+  GROUP BY 1, 2, 3, 4
+  HAVING sum(PMT_AMT) > 0 AND sum(QUANTITY_PAID) > 0)
+SELECT cl.code, count(*) AS lines, count_if(pa.price > 0) AS priced,
+       count_if(abs(cl.paid - cl.units * pa.price) <= 0.01) AS paid_for_billed_units,
+       count_if(cl.units > pa.approved) AS billed_over_approved,
+       count_if(cl.units > pa.approved AND cl.paid <= pa.approved * pa.price + 0.01) AS over_but_paid_within
+FROM cl JOIN pa ON pa.pa = cl.pa AND pa.code = cl.code
+GROUP BY 1 ORDER BY lines DESC LIMIT 25
 
-I also want to take this opportunity to thank you for all the advice and guidance you’ve given me over the years. You’ve become more of a mentor to me than just someone I worked for, and I hope you know how much I appreciate that.
 
-I would really love for us to stay in touch. My personal email is …@gmail.com and my number is ….
+
+
+
+-- Q3: are voids and adjustments in the table, and do they net within the claim?
+WITH x AS (
+  SELECT ClaimID, LN_NO, count(*) AS rows_, count_if(PMT_AMT > 0) AS pos,
+         count_if(PMT_AMT < 0) AS neg, sum(PMT_AMT) AS paid
+  FROM main.prod_input.all_data_C_A
+  WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
+  GROUP BY 1, 2)
+SELECT count(*) AS claim_lines, count_if(rows_ > 1) AS multi_row_lines,
+       count_if(neg > 0) AS lines_with_negative, count_if(neg > 0 AND pos > 0) AS netted_in_claim,
+       count_if(paid = 0) AS net_zero, count_if(paid < 0) AS net_negative
+FROM x
+
+
+
+
+
