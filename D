@@ -1,50 +1,37 @@
--- Q1: is there an allowed/paid units column, a claim status, or an original-claim link?
-SELECT column_name, data_type
-FROM main.information_schema.columns
-WHERE table_schema = 'prod_input' AND table_name = 'all_data_c_a'
-  AND lower(column_name) RLIKE 'unit|qty|quant|allow|bill|chrg|charge|sta|void|adj|orig|repl|freq|icn|ref|seq'
-ORDER BY 1
-
-
--- Q2: does the PA unit price explain payment, by code?
-WITH pa AS (
-  SELECT trim(ACTVTY_PA_NO) AS pa, trim(ACTVTY_PROC_CD) AS code,
-         max(try_cast(ACTVTY_UNIT_PRICE AS DOUBLE)) AS price,
-         max(try_cast(ACTVTY_UNITS_ALLOW AS DOUBLE)) AS approved
-  FROM main.prod_input.pa_case_event_activity
-  WHERE upper(trim(ACTVTY_STA)) = 'A'
-  GROUP BY 1, 2),
-cl AS (
-  SELECT ClaimID, LN_NO, trim(PROC_CD) AS code, trim(CAST(EVENT_PA_NO AS STRING)) AS pa,
-         sum(QUANTITY_PAID) AS units, sum(PMT_AMT) AS paid
-  FROM main.prod_input.all_data_C_A
-  WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
-  GROUP BY 1, 2, 3, 4
-  HAVING sum(PMT_AMT) > 0 AND sum(QUANTITY_PAID) > 0)
-SELECT cl.code, count(*) AS lines, count_if(pa.price > 0) AS priced,
-       count_if(abs(cl.paid - cl.units * pa.price) <= 0.01) AS paid_for_billed_units,
-       count_if(cl.units > pa.approved) AS billed_over_approved,
-       count_if(cl.units > pa.approved AND cl.paid <= pa.approved * pa.price + 0.01) AS over_but_paid_within
-FROM cl JOIN pa ON pa.pa = cl.pa AND pa.code = cl.code
-GROUP BY 1 ORDER BY lines DESC LIMIT 25
+-- Q4: what the adjudication status means, and whether ALLOW_AMT differs from PMT_AMT
+SELECT ADJU_STA, ADJU_STA_DESCRIPTION, count(*) AS lines, count_if(PMT_AMT > 0) AS paid_lines,
+       round(sum(PMT_AMT), 0) AS paid, count_if(ALLOW_AMT = PMT_AMT) AS allow_eq_paid,
+       count_if(ALLOW_AMT > PMT_AMT) AS allow_above_paid
+FROM main.prod_input.all_data_C_A
+WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
+GROUP BY 1, 2 ORDER BY 3 DESC
 
 
 
 
-
--- Q3: are voids and adjustments in the table, and do they net within the claim?
-WITH x AS (
-  SELECT ClaimID, LN_NO, count(*) AS rows_, count_if(PMT_AMT > 0) AS pos,
-         count_if(PMT_AMT < 0) AS neg, sum(PMT_AMT) AS paid
-  FROM main.prod_input.all_data_C_A
-  WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
-  GROUP BY 1, 2)
-SELECT count(*) AS claim_lines, count_if(rows_ > 1) AS multi_row_lines,
-       count_if(neg > 0) AS lines_with_negative, count_if(neg > 0 AND pos > 0) AS netted_in_claim,
-       count_if(paid = 0) AS net_zero, count_if(paid < 0) AS net_negative
-FROM x
+-- Q5: the sampled duplicates on two claims (H0037, 99233, 99284): voided or replaced originals?
+SELECT ClaimID, LN_NO, PROC_CD, Svc_Begin_Dt, ADJU_STA, ADJU_STA_DESCRIPTION, STATUS_REASON_CODE, STA_SEQ_NO,
+       QUANTITY_PAID, BILL_AMT, ALLOW_AMT, PMT_AMT
+FROM main.prod_input.all_data_C_A
+WHERE ClaimID IN ('261485002927001C','261905002737001C','261175002682001C','261905002679001C',
+                  '262395002972002C','262435002919002C','261325006820001C','261325006885001C',
+                  '261105002153001C','261825001126001C')
+ORDER BY PROC_CD, Svc_Begin_Dt, ClaimID
 
 
+
+-- Q6: do the claim's member and provider ids match the PA table's? (decides lookup without a PA number)
+WITH pa AS (SELECT DISTINCT trim(ACTVTY_PA_NO) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m, trim(CAST(PR_ID AS STRING)) AS p
+            FROM main.prod_input.pa_case_event_activity),
+cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(MEMBER_KEY AS STRING)) AS m,
+              trim(CAST(BProv_ID AS STRING)) AS b, trim(CAST(SProv_ID AS STRING)) AS s
+       FROM main.prod_input.all_data_C_A
+       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND EVENT_PA_NO IS NOT NULL)
+SELECT count(*) AS pairs, count_if(cl.m = pa.m) AS member_same,
+       count_if(regexp_replace(cl.m, '^0+', '') = regexp_replace(pa.m, '^0+', '')) AS member_same_no_zeros,
+       count_if(cl.b = pa.p) AS billing_same, count_if(cl.s = pa.p) AS servicing_same,
+       count_if(regexp_replace(cl.b, '^0+', '') = regexp_replace(pa.p, '^0+', '')) AS billing_same_no_zeros
+FROM cl JOIN pa USING (pa)
 
 
 
