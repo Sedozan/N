@@ -1,41 +1,28 @@
-SELECT grouping(code) AS is_total, code,
-       count(*) AS lines,
-       count_if(paid_units < units - 0.25) AS paid_for_fewer,
-       round(avg(CASE WHEN paid_units < units - 0.25
-                      THEN CAST(abs(paid_units - round(paid_units)) <= 0.05 AS INT) END), 2) AS fewer_whole,
-       round(percentile_approx(paid / units, 0.5), 2) AS med_paid_per_unit,
-       round(percentile_approx(rate, 0.5), 2) AS med_rate,
-       round(sum(units - paid_units)) AS units_not_paid_for
-FROM pie_lines
-WHERE units > 0
+WITH r AS (
+  SELECT code, units, paid, paid_units,
+         count(*) OVER w_mods AS n_mods, percentile_approx(paid / units, 0.5) OVER w_mods AS r_mods,
+         count(*) OVER w_pos AS n_pos, percentile_approx(paid / units, 0.5) OVER w_pos AS r_pos,
+         count(*) OVER w_prov AS n_prov, percentile_approx(paid / units, 0.5) OVER w_prov AS r_prov
+  FROM pie_lines
+  WHERE units > 0
+  WINDOW w_mods AS (PARTITION BY code, array_join(array_sort(mods), ' '), trunc(dos, 'MM')),
+         w_pos AS (PARTITION BY code, array_join(array_sort(mods), ' '), pos, trunc(dos, 'MM')),
+         w_prov AS (PARTITION BY code, array_join(array_sort(mods), ' '), bprov, trunc(dos, 'MM'))),
+m AS (
+  SELECT *,
+         n_mods >= 5 AND abs(paid - units * r_mods) <= greatest(0.01, 0.0005 * units) AS full_mods,
+         n_pos >= 5 AND abs(paid - units * r_pos) <= greatest(0.01, 0.0005 * units) AS full_pos,
+         n_prov >= 5 AND abs(paid - units * r_prov) <= greatest(0.01, 0.0005 * units) AS full_prov
+  FROM r WHERE paid_units < units - 0.25)
+SELECT grouping(code) AS is_total, code, count(*) AS paid_for_fewer,
+       count_if(full_mods) AS full_code_mods,
+       count_if(full_pos) AS full_code_mods_pos,
+       count_if(full_prov) AS full_code_mods_provider,
+       count_if(full_mods OR full_pos OR full_prov) AS full_any,
+       count_if(NOT coalesce(full_mods OR full_pos OR full_prov, false) AND n_mods >= 5
+                AND round(try_divide(paid, r_mods)) BETWEEN 1 AND units
+                AND abs(paid - round(try_divide(paid, r_mods)) * r_mods) <= 0.01) AS whole_cut_code_mods
+FROM m
 GROUP BY ROLLUP(code)
-ORDER BY is_total DESC, units_not_paid_for DESC
-LIMIT 31
-
-
-
-WITH s AS (
-  SELECT * FROM main.policy_kb.kb_line_authorizations
-  WHERE run_id = (SELECT max(run_id) FROM main.policy_kb.kb_line_authorizations)
-    AND pa_status = 'pa_units_over')
-SELECT code, count(*) AS lines,
-       round(sum(units), 1) AS billed, round(sum(paid_units), 1) AS paid_for,
-       round(sum(excess), 2) AS above, round(sum(excess * pay_rate), 2) AS paid_above,
-       round(percentile_approx(excess / ep_units, 0.5), 4) AS med_above_share,
-       round(percentile_approx(paid / units, 0.5), 2) AS med_paid_per_billed_unit,
-       round(percentile_approx(line_rate, 0.5), 2) AS med_line_rate,
-       round(percentile_approx(ep_price, 0.5), 2) AS med_pa_price,
-       count_if(abs(paid_units - round(paid_units)) <= 0.05) AS whole_units_paid
-FROM s GROUP BY code ORDER BY lines DESC
-
-
-
-SELECT check_type, tier,
-       count_if(run_id = 'detect-20261203T193039Z-e6c2') AS findings_719,
-       count_if(run_id = n.r) AS findings_7110,
-       round(sum(CASE WHEN run_id = 'detect-20261203T193039Z-e6c2' THEN paid END)) AS paid_719,
-       round(sum(CASE WHEN run_id = n.r THEN paid END)) AS paid_7110
-FROM main.policy_kb.kb_findings
-CROSS JOIN (SELECT max(run_id) AS r FROM main.policy_kb.kb_findings) n
-WHERE run_id IN ('detect-20261203T193039Z-e6c2', n.r)
-GROUP BY check_type, tier ORDER BY check_type, tier
+ORDER BY is_total DESC, paid_for_fewer DESC
+LIMIT 21
