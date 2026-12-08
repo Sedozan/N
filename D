@@ -1,3 +1,29 @@
+WITH s AS (SELECT pa FROM main.policy_kb.kb_line_authorizations
+           WHERE run_id = (SELECT max(run_id) FROM main.policy_kb.kb_line_authorizations)),
+     e AS (SELECT trim(CAST(ACTVTY_PA_NO AS STRING)) AS pa, max(EVENT_TYP_DESC) AS event_type
+           FROM main.prod_input.pa_case_event_activity GROUP BY 1)
+SELECT coalesce(e.event_type, '(none)') AS event_type, count(*) AS lines, count(DISTINCT s.pa) AS pa_numbers
+FROM s LEFT JOIN e ON e.pa = s.pa
+GROUP BY 1 ORDER BY lines DESC
+
+
+
+
+
+
+SELECT date_trunc('MONTH', dos) AS month, count(*) AS lines,
+       count_if(pa_status = 'pa_within_billed_over') AS cut_back,
+       count_if(pa_status = 'pa_units_over') AS paid_above,
+       round(sum(excess), 1) AS miles_above,
+       round(sum(excess * pay_rate), 2) AS dollars_above
+FROM main.policy_kb.kb_line_authorizations
+WHERE run_id = (SELECT max(run_id) FROM main.policy_kb.kb_line_authorizations)
+  AND code = 'S0215'
+GROUP BY 1 ORDER BY 1
+
+
+
+
 WITH r AS (
   SELECT code, units, paid, paid_units,
          count(*) OVER w_mods AS n_mods, percentile_approx(paid / units, 0.5) OVER w_mods AS r_mods,
