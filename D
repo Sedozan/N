@@ -1,27 +1,41 @@
--- Q9: does the claims table's own PRI_AHCCCS_ID match the PA's, and how often is it filled?
-WITH pa AS (SELECT DISTINCT trim(ACTVTY_PA_NO) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m
-            FROM main.prod_input.pa_case_event_activity),
-cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m
-       FROM main.prod_input.all_data_C_A
-       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND EVENT_PA_NO IS NOT NULL)
-SELECT count(*) AS pairs, count_if(cl.m = pa.m) AS member_same,
-       (SELECT round(avg(CASE WHEN coalesce(trim(CAST(PRI_AHCCCS_ID AS STRING)), '') <> '' THEN 1 ELSE 0 END), 4)
-        FROM main.prod_input.all_data_C_A
-        WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01') AS share_of_lines_filled
-FROM cl JOIN pa USING (pa)
+SELECT grouping(code) AS is_total, code,
+       count(*) AS lines,
+       count_if(paid_units < units - 0.25) AS paid_for_fewer,
+       round(avg(CASE WHEN paid_units < units - 0.25
+                      THEN CAST(abs(paid_units - round(paid_units)) <= 0.05 AS INT) END), 2) AS fewer_whole,
+       round(percentile_approx(paid / units, 0.5), 2) AS med_paid_per_unit,
+       round(percentile_approx(rate, 0.5), 2) AS med_rate,
+       round(sum(units - paid_units)) AS units_not_paid_for
+FROM pie_lines
+WHERE units > 0
+GROUP BY ROLLUP(code)
+ORDER BY is_total DESC, units_not_paid_for DESC
+LIMIT 31
 
 
 
--- Q10: paid lines without a PA number that an approved authorization covers (member, servicing provider, code, date)
-WITH pa AS (SELECT trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m, trim(CAST(PR_ID AS STRING)) AS p,
-                   upper(trim(ACTVTY_PROC_CD)) AS code, try_cast(EVENT_BEG_DAT AS DATE) AS f,
-                   try_cast(EVENT_END_DAT AS DATE) AS t
-            FROM main.prod_input.pa_case_event_activity WHERE upper(trim(ACTVTY_STA)) = 'A'),
-cl AS (SELECT concat_ws('-', ClaimID, LN_NO) AS line_id, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m,
-              trim(CAST(SProv_ID AS STRING)) AS p, upper(trim(PROC_CD)) AS code, Svc_Begin_Dt AS dos, PMT_AMT
-       FROM main.prod_input.all_data_C_A
-       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND PMT_AMT > 0
-         AND coalesce(trim(CAST(EVENT_PA_NO AS STRING)), '') IN ('', '-1', '0'))
-SELECT cl.code, count(DISTINCT cl.line_id) AS lines_covered, round(sum(DISTINCT cl.PMT_AMT), 0) AS approx_paid
-FROM cl JOIN pa ON pa.m = cl.m AND pa.p = cl.p AND pa.code = cl.code AND cl.dos BETWEEN pa.f AND pa.t
-GROUP BY 1 ORDER BY 2 DESC LIMIT 20
+WITH s AS (
+  SELECT * FROM main.policy_kb.kb_line_authorizations
+  WHERE run_id = (SELECT max(run_id) FROM main.policy_kb.kb_line_authorizations)
+    AND pa_status = 'pa_units_over')
+SELECT code, count(*) AS lines,
+       round(sum(units), 1) AS billed, round(sum(paid_units), 1) AS paid_for,
+       round(sum(excess), 2) AS above, round(sum(excess * pay_rate), 2) AS paid_above,
+       round(percentile_approx(excess / ep_units, 0.5), 4) AS med_above_share,
+       round(percentile_approx(paid / units, 0.5), 2) AS med_paid_per_billed_unit,
+       round(percentile_approx(line_rate, 0.5), 2) AS med_line_rate,
+       round(percentile_approx(ep_price, 0.5), 2) AS med_pa_price,
+       count_if(abs(paid_units - round(paid_units)) <= 0.05) AS whole_units_paid
+FROM s GROUP BY code ORDER BY lines DESC
+
+
+
+SELECT check_type, tier,
+       count_if(run_id = 'detect-20261203T193039Z-e6c2') AS findings_719,
+       count_if(run_id = n.r) AS findings_7110,
+       round(sum(CASE WHEN run_id = 'detect-20261203T193039Z-e6c2' THEN paid END)) AS paid_719,
+       round(sum(CASE WHEN run_id = n.r THEN paid END)) AS paid_7110
+FROM main.policy_kb.kb_findings
+CROSS JOIN (SELECT max(run_id) AS r FROM main.policy_kb.kb_findings) n
+WHERE run_id IN ('detect-20261203T193039Z-e6c2', n.r)
+GROUP BY check_type, tier ORDER BY check_type, tier
