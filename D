@@ -1,18 +1,27 @@
--- Q7: is MEMBER_KEY one-to-one with PRI_AHCCCS_ID on lines that carry a PA number?
+-- Q9: does the claims table's own PRI_AHCCCS_ID match the PA's, and how often is it filled?
 WITH pa AS (SELECT DISTINCT trim(ACTVTY_PA_NO) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m
             FROM main.prod_input.pa_case_event_activity),
-cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(MEMBER_KEY AS STRING)) AS k
-       FROM main.prod_input.all_data_C_A WHERE CLM_TYP = 'F' AND EVENT_PA_NO IS NOT NULL),
-x AS (SELECT DISTINCT cl.k, pa.m FROM cl JOIN pa USING (pa) WHERE coalesce(pa.m, '') <> '')
-SELECT count(DISTINCT k) AS member_keys, count(DISTINCT m) AS ahcccs_ids,
-       (SELECT count(*) FROM (SELECT k FROM x GROUP BY k HAVING count(DISTINCT m) > 1)) AS keys_with_two_ids,
-       (SELECT count(*) FROM (SELECT m FROM x GROUP BY m HAVING count(DISTINCT k) > 1)) AS ids_with_two_keys
-FROM x
+cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m
+       FROM main.prod_input.all_data_C_A
+       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND EVENT_PA_NO IS NOT NULL)
+SELECT count(*) AS pairs, count_if(cl.m = pa.m) AS member_same,
+       (SELECT round(avg(CASE WHEN coalesce(trim(CAST(PRI_AHCCCS_ID AS STRING)), '') <> '' THEN 1 ELSE 0 END), 4)
+        FROM main.prod_input.all_data_C_A
+        WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01') AS share_of_lines_filled
+FROM cl JOIN pa USING (pa)
 
 
 
--- Q8: is there a member table that maps MEMBER_KEY to the AHCCCS ID?
-SELECT table_schema, table_name, column_name
-FROM main.information_schema.columns
-WHERE lower(column_name) = 'member_key' OR lower(column_name) LIKE '%ahcccs_id%'
-ORDER BY 1, 2
+-- Q10: paid lines without a PA number that an approved authorization covers (member, servicing provider, code, date)
+WITH pa AS (SELECT trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m, trim(CAST(PR_ID AS STRING)) AS p,
+                   upper(trim(ACTVTY_PROC_CD)) AS code, try_cast(EVENT_BEG_DAT AS DATE) AS f,
+                   try_cast(EVENT_END_DAT AS DATE) AS t
+            FROM main.prod_input.pa_case_event_activity WHERE upper(trim(ACTVTY_STA)) = 'A'),
+cl AS (SELECT concat_ws('-', ClaimID, LN_NO) AS line_id, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m,
+              trim(CAST(SProv_ID AS STRING)) AS p, upper(trim(PROC_CD)) AS code, Svc_Begin_Dt AS dos, PMT_AMT
+       FROM main.prod_input.all_data_C_A
+       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND PMT_AMT > 0
+         AND coalesce(trim(CAST(EVENT_PA_NO AS STRING)), '') IN ('', '-1', '0'))
+SELECT cl.code, count(DISTINCT cl.line_id) AS lines_covered, round(sum(DISTINCT cl.PMT_AMT), 0) AS approx_paid
+FROM cl JOIN pa ON pa.m = cl.m AND pa.p = cl.p AND pa.code = cl.code AND cl.dos BETWEEN pa.f AND pa.t
+GROUP BY 1 ORDER BY 2 DESC LIMIT 20
