@@ -1,37 +1,18 @@
--- Q4: what the adjudication status means, and whether ALLOW_AMT differs from PMT_AMT
-SELECT ADJU_STA, ADJU_STA_DESCRIPTION, count(*) AS lines, count_if(PMT_AMT > 0) AS paid_lines,
-       round(sum(PMT_AMT), 0) AS paid, count_if(ALLOW_AMT = PMT_AMT) AS allow_eq_paid,
-       count_if(ALLOW_AMT > PMT_AMT) AS allow_above_paid
-FROM main.prod_input.all_data_C_A
-WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01'
-GROUP BY 1, 2 ORDER BY 3 DESC
-
-
-
-
--- Q5: the sampled duplicates on two claims (H0037, 99233, 99284): voided or replaced originals?
-SELECT ClaimID, LN_NO, PROC_CD, Svc_Begin_Dt, ADJU_STA, ADJU_STA_DESCRIPTION, STATUS_REASON_CODE, STA_SEQ_NO,
-       QUANTITY_PAID, BILL_AMT, ALLOW_AMT, PMT_AMT
-FROM main.prod_input.all_data_C_A
-WHERE ClaimID IN ('261485002927001C','261905002737001C','261175002682001C','261905002679001C',
-                  '262395002972002C','262435002919002C','261325006820001C','261325006885001C',
-                  '261105002153001C','261825001126001C')
-ORDER BY PROC_CD, Svc_Begin_Dt, ClaimID
-
-
-
--- Q6: do the claim's member and provider ids match the PA table's? (decides lookup without a PA number)
-WITH pa AS (SELECT DISTINCT trim(ACTVTY_PA_NO) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m, trim(CAST(PR_ID AS STRING)) AS p
+-- Q7: is MEMBER_KEY one-to-one with PRI_AHCCCS_ID on lines that carry a PA number?
+WITH pa AS (SELECT DISTINCT trim(ACTVTY_PA_NO) AS pa, trim(CAST(PRI_AHCCCS_ID AS STRING)) AS m
             FROM main.prod_input.pa_case_event_activity),
-cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(MEMBER_KEY AS STRING)) AS m,
-              trim(CAST(BProv_ID AS STRING)) AS b, trim(CAST(SProv_ID AS STRING)) AS s
-       FROM main.prod_input.all_data_C_A
-       WHERE CLM_TYP = 'F' AND Svc_Begin_Dt >= '2026-04-01' AND EVENT_PA_NO IS NOT NULL)
-SELECT count(*) AS pairs, count_if(cl.m = pa.m) AS member_same,
-       count_if(regexp_replace(cl.m, '^0+', '') = regexp_replace(pa.m, '^0+', '')) AS member_same_no_zeros,
-       count_if(cl.b = pa.p) AS billing_same, count_if(cl.s = pa.p) AS servicing_same,
-       count_if(regexp_replace(cl.b, '^0+', '') = regexp_replace(pa.p, '^0+', '')) AS billing_same_no_zeros
-FROM cl JOIN pa USING (pa)
+cl AS (SELECT DISTINCT trim(CAST(EVENT_PA_NO AS STRING)) AS pa, trim(CAST(MEMBER_KEY AS STRING)) AS k
+       FROM main.prod_input.all_data_C_A WHERE CLM_TYP = 'F' AND EVENT_PA_NO IS NOT NULL),
+x AS (SELECT DISTINCT cl.k, pa.m FROM cl JOIN pa USING (pa) WHERE coalesce(pa.m, '') <> '')
+SELECT count(DISTINCT k) AS member_keys, count(DISTINCT m) AS ahcccs_ids,
+       (SELECT count(*) FROM (SELECT k FROM x GROUP BY k HAVING count(DISTINCT m) > 1)) AS keys_with_two_ids,
+       (SELECT count(*) FROM (SELECT m FROM x GROUP BY m HAVING count(DISTINCT k) > 1)) AS ids_with_two_keys
+FROM x
 
 
 
+-- Q8: is there a member table that maps MEMBER_KEY to the AHCCCS ID?
+SELECT table_schema, table_name, column_name
+FROM main.information_schema.columns
+WHERE lower(column_name) = 'member_key' OR lower(column_name) LIKE '%ahcccs_id%'
+ORDER BY 1, 2
