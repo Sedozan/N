@@ -1,18 +1,11 @@
-WITH l AS (
-  SELECT trim(CAST(ClaimID AS STRING)) AS claim, trim(CAST(LN_NO AS STRING)) AS ln,
-         max(to_date(Svc_Begin_Dt)) AS dos, sum(CAST(QUANTITY_PAID AS DOUBLE)) AS units,
-         sum(CAST(PMT_AMT AS DOUBLE)) AS paid
-  FROM main.prod_input.all_data_C_A
-  WHERE upper(trim(CAST(PROC_CD AS STRING))) = 'H2038' AND upper(trim(CAST(FORM_TYP AS STRING))) = 'A'
-    AND CLM_TYP = 'F' AND to_date(Svc_Begin_Dt) >= DATE'2026-04-01'
-  GROUP BY 1, 2),
-c AS (
-  SELECT l.claim, l.ln, l.dos, l.paid, max(CASE WHEN p.code IS NOT NULL THEN 1 ELSE 0 END) AS has_rule
-  FROM l LEFT JOIN main.policy_kb_bi.policy_rules p ON p.code = 'H2038'
-    AND (p.in_force_from IS NULL OR l.dos >= p.in_force_from)
-    AND (p.in_force_to IS NULL OR l.dos <= p.in_force_to)
-  WHERE l.units > 0 AND l.paid > 0
-  GROUP BY 1, 2, 3, 4)
-SELECT date_format(dos, 'yyyy-MM') AS month, count(*) AS lines, round(sum(paid), 0) AS paid,
-       sum(has_rule) AS lines_with_a_rule
-FROM c GROUP BY 1 ORDER BY 1
+-- Which source covers H2038, and from when
+SELECT source, how_code_is_involved, level, in_force_from, in_force_to, rule
+FROM main.policy_kb_bi.policy_rules WHERE code = 'H2038' ORDER BY in_force_from;
+
+-- All FFS professional rows by month: are September to November complete?
+SELECT date_format(to_date(Svc_Begin_Dt), 'yyyy-MM') AS month, count(*) AS row_count,
+       round(sum(CAST(PMT_AMT AS DOUBLE)), 0) AS paid
+FROM main.prod_input.all_data_C_A
+WHERE CLM_TYP = 'F' AND upper(trim(CAST(FORM_TYP AS STRING))) = 'A'
+  AND to_date(Svc_Begin_Dt) >= DATE'2026-04-01'
+GROUP BY 1 ORDER BY 1;
