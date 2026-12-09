@@ -1,14 +1,5 @@
-WITH r AS (
-  SELECT code, rule, level, in_force_from, in_force_to, source, where_in_source,
-         row_number() OVER (PARTITION BY source, level ORDER BY code) AS rn
-  FROM main.policy_kb_bi.policy_rules
-  WHERE in_force_from <= DATE'2026-11-26'
-    AND (in_force_to IS NULL OR in_force_to >= DATE'2026-11-26')
-    AND code NOT IN ('H2038','S0215','H0018')
-    AND coalesce(how_code_is_involved,'') NOT ILIKE '%partner%')
-SELECT code, rule, level, in_force_from,
-       coalesce(cast(in_force_to AS string),'still in force') AS in_force_to,
-       source, where_in_source
-FROM r WHERE rn = 1
-ORDER BY source, level
-LIMIT 10;
+SELECT code, rule, source
+FROM main.policy_kb_bi.policy_rules
+WHERE rule RLIKE '([A-Za-z/], ){4,}'
+   OR rule RLIKE '^[a-z]'
+   OR rule LIKE '%unit(s)%year%';
