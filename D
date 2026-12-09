@@ -1,14 +1,18 @@
--- Slide 9: the columns cut off in your screenshot
-SELECT source, version, locator, quote FROM main.policy_kb.kb_findings
-WHERE run_id = 'detect-20261208T202439Z-0d70' AND check_type = 'pair_prohibited'
-  AND tier = 'violation' AND code = 'H2025' AND dos = '2026-10-26' AND at_risk > 0 LIMIT 1;
-
--- Slide 6: the rule as stored
-SELECT code, how_code_is_involved, rule_type, rule, level, in_force_from, in_force_to,
-       source, where_in_source, policy_words, source_link
-FROM main.policy_kb_bi.policy_rules WHERE code = 'H2025' AND rule LIKE '%H2027%';
-
--- Slide 5: is the H2038 gap only before 10/2026?
-SELECT date_format(dos, 'yyyy-MM') AS month, sum(lines) AS lines, round(sum(paid), 0) AS paid,
-       sum(CASE WHEN any_rule THEN lines ELSE 0 END) AS lines_with_a_rule
-FROM p01_cov WHERE code = 'H2038' GROUP BY 1 ORDER BY 1;
+WITH l AS (
+  SELECT trim(CAST(ClaimID AS STRING)) AS claim, trim(CAST(LN_NO AS STRING)) AS ln,
+         max(to_date(Svc_Begin_Dt)) AS dos, sum(CAST(QUANTITY_PAID AS DOUBLE)) AS units,
+         sum(CAST(PMT_AMT AS DOUBLE)) AS paid
+  FROM main.prod_input.all_data_C_A
+  WHERE upper(trim(CAST(PROC_CD AS STRING))) = 'H2038' AND upper(trim(CAST(FORM_TYP AS STRING))) = 'A'
+    AND CLM_TYP = 'F' AND to_date(Svc_Begin_Dt) >= DATE'2026-04-01'
+  GROUP BY 1, 2),
+c AS (
+  SELECT l.claim, l.ln, l.dos, l.paid, max(CASE WHEN p.code IS NOT NULL THEN 1 ELSE 0 END) AS has_rule
+  FROM l LEFT JOIN main.policy_kb_bi.policy_rules p ON p.code = 'H2038'
+    AND (p.in_force_from IS NULL OR l.dos >= p.in_force_from)
+    AND (p.in_force_to IS NULL OR l.dos <= p.in_force_to)
+  WHERE l.units > 0 AND l.paid > 0
+  GROUP BY 1, 2, 3, 4)
+SELECT date_format(dos, 'yyyy-MM') AS month, count(*) AS lines, round(sum(paid), 0) AS paid,
+       sum(has_rule) AS lines_with_a_rule
+FROM c GROUP BY 1 ORDER BY 1
