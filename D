@@ -1,5 +1,19 @@
-SELECT code, rule, source
-FROM main.policy_kb_bi.policy_rules
-WHERE rule RLIKE '([A-Za-z/], ){4,}'
-   OR rule RLIKE '^[a-z]'
-   OR rule LIKE '%unit(s)%year%';
+SELECT code, tier, paid_units_basis, count(*) AS lines,
+       sum(CASE WHEN units >= 30 THEN 1 ELSE 0 END) AS lines_30_units_or_more,
+       round(sum(at_risk), 2) AS at_risk
+FROM main.policy_kb.kb_findings
+WHERE run_id = 'detect-20261214T021707Z-482b' AND check_type = 'units_limit'
+GROUP BY 1, 2, 3 ORDER BY tier DESC, lines DESC
+
+
+
+SELECT a.check_type, count(*) AS lines,
+       min(a.dos) AS first_dos, max(a.dos) AS last_dos
+FROM main.policy_kb.kb_findings a
+WHERE a.run_id = 'detect-20261214T021707Z-482b'
+  AND NOT EXISTS (
+    SELECT 1 FROM main.policy_kb.kb_findings b
+    WHERE b.run_id = 'detect-20261210T145751Z-3031'
+      AND b.line_id = a.line_id
+      AND b.check_type = a.check_type)
+GROUP BY 1 ORDER BY lines DESC
