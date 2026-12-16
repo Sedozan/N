@@ -1,19 +1,16 @@
-SELECT code, tier, paid_units_basis, count(*) AS lines,
-       sum(CASE WHEN units >= 30 THEN 1 ELSE 0 END) AS lines_30_units_or_more,
-       round(sum(at_risk), 2) AS at_risk
-FROM main.policy_kb.kb_findings
-WHERE run_id = 'detect-20261214T021707Z-482b' AND check_type = 'units_limit'
-GROUP BY 1, 2, 3 ORDER BY tier DESC, lines DESC
+from functools import reduce
+from pyspark.sql import functions as F
 
-
-
-SELECT a.check_type, count(*) AS lines,
-       min(a.dos) AS first_dos, max(a.dos) AS last_dos
-FROM main.policy_kb.kb_findings a
-WHERE a.run_id = 'detect-20261214T021707Z-482b'
-  AND NOT EXISTS (
-    SELECT 1 FROM main.policy_kb.kb_findings b
-    WHERE b.run_id = 'detect-20261210T145751Z-3031'
-      AND b.line_id = a.line_id
-      AND b.check_type = a.check_type)
-GROUP BY 1 ORDER BY lines DESC
+tbls = sorted(r.tableName for r in spark.sql(
+    "SHOW TABLES IN main.sedo LIKE 'medicaid_ncci_edit*'").collect())
+for t in tbls:
+    df = spark.table(f"main.sedo.{t}")
+    cols = [c for c, typ in df.dtypes if typ == "string"]
+    if not cols:
+        continue
+    hits = df.filter(reduce(lambda a, b: a | b,
+                            [F.trim(F.col(c)) == "S9480" for c in cols]))
+    n = hits.count()
+    if n:
+        print(t, n)
+        hits.show(50, truncate=False)
