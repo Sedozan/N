@@ -70,6 +70,9 @@ TEXT_COLS = [
 # Frequency code to days, for the policy windows
 FREQ_CD_TO_DAYS = {"D": 1, "W": 7, "M": 30, "Y": 365, "L": 99999}
 NO_LIMIT_VALUES = []  # limit values in the policy file that mean "no limit", e.g. [999]; check the file before setting
+# What Limit 1 and Limit 2 count inside their window: "lines" (services, as before) or "units" (sum of QUANTITY_PAID).
+# Limits such as 24 per day or 380 per year are almost certainly units; the table printed under "Policy Limits" shows which.
+FREQ_LIMIT_BASIS = "lines"
 
 AGE_GROUPS_MEDICAID = [
     (0, 3, "infants_and_toddlers"),
@@ -125,28 +128,33 @@ def pair_reference(pairs, proc_lines, scope):
 
 def trailing_window_counts(frame, limit_col, window_col, group_key):
     """
-    For each line with a limit: how many lines in its provider-member-code group fall in the trailing window
-    that ends on its service date (the service date is day 1 of the window), and the date of the first of them.
+    For each line with a limit, over its provider-member-code group and the trailing window that ends on its
+    service date (the service date is day 1 of the window):
+        lines       how many lines fall in the window
+        units       the QUANTITY_PAID summed over those lines
+        first_date  the service date of the first of them
     Lines later in sort order on the same day are not counted, as before.
     """
     rows = frame[limit_col].notna() & frame[window_col].notna() & frame["SRV_BEG_CALENDAR_KEY"].notna()
-    sub = frame.loc[rows, group_key + ["SRV_BEG_CALENDAR_KEY", window_col]].sort_values(
+    sub = frame.loc[rows, group_key + ["SRV_BEG_CALENDAR_KEY", window_col, "QUANTITY_PAID"]].sort_values(
         group_key + ["SRV_BEG_CALENDAR_KEY"], kind="stable"
     )
-    idx, counts, firsts = [], [], []
+    idx, lines, units, firsts = [], [], [], []
     for _, g in sub.groupby(group_key, sort=False):
         dates = g["SRV_BEG_CALENDAR_KEY"].to_numpy(dtype="datetime64[D]")
         days = max(int(g[window_col].iloc[0]), 1)
         first = np.searchsorted(dates, dates - np.timedelta64(days - 1, "D"), side="left")
+        running_units = np.concatenate([[0.0], np.cumsum(g["QUANTITY_PAID"].to_numpy(dtype=float))])
         idx.append(g.index.to_numpy())
-        counts.append(np.arange(1, len(dates) + 1) - first)
+        lines.append(np.arange(1, len(dates) + 1) - first)
+        units.append(running_units[1:] - running_units[first])
         firsts.append(dates[first])
     if not idx:
-        return pd.Series(np.nan, index=frame.index), pd.Series(pd.NaT, index=frame.index)
-    idx = np.concatenate(idx)
-    count = pd.Series(np.concatenate(counts), index=idx).reindex(frame.index)
-    first_date = pd.Series(pd.to_datetime(np.concatenate(firsts)), index=idx).reindex(frame.index)
-    return count, first_date
+        return pd.DataFrame({"lines": np.nan, "units": np.nan, "first_date": pd.NaT}, index=frame.index)
+    return pd.DataFrame(
+        {"lines": np.concatenate(lines), "units": np.concatenate(units), "first_date": pd.to_datetime(np.concatenate(firsts))},
+        index=np.concatenate(idx),
+    ).reindex(frame.index)
 
 # COMMAND ----------
 
@@ -349,6 +357,21 @@ print(f"Lines with a primary pair unusual among peers: {unusual_primary_lines:,}
 print(f"Lines with a rare secondary pair: {df['any_rare_secondary'].sum():,} ({df['any_rare_secondary'].mean():.1%} of lines)")
 print(f"Providers with any rare pair: {rare_pair_evidence[provider_id].nunique():,} of {len(pair_provider):,} | "
       f"with 10%+ of lines on rare primary pairs: {(rare_share >= 0.10).sum():,} | with 25%+: {(rare_share >= 0.25).sum():,}")
+# Where the rare primary pairs sit. One peer group or a few diagnosis families carrying most of them points to a
+# specialty inside the peer group (split PEER_GROUPS) more than to billing patterns.
+share_by_group = pd.DataFrame({
+    "providers": provider_peer.value_counts(),
+    "with_10pct_rare_primary": (rare_share >= 0.10).groupby(provider_peer).sum(),
+})
+print("\nProviders with 10%+ of lines on rare primary pairs, by peer group:")
+print(share_by_group.to_string())
+top_families = (
+    rare_pair_evidence[rare_pair_evidence["role"] == "primary"]
+    .groupby("dx3").agg(providers=(provider_id, "nunique"), lines=("lines", "sum"), paid=("paid", "sum"))
+    .sort_values("lines", ascending=False)
+)
+print(f"\nRare primary pairs by diagnosis family (top 10 of {len(top_families):,}):")
+print(top_families.head(10).to_string())
 del pairs, primary, secondary
 
 # COMMAND ----------
@@ -524,8 +547,20 @@ df_pol = df_merged.merge(policy_df[policy_cols], on="PROC_CD", how="left", valid
 print(f"Rows: {len(df_pol):,}")
 print(f"Rows with Limit 1: {df_pol['Limit 1'].notna().sum():,}")
 print(f"Rows with Limit 2: {df_pol['Limit 2'].notna().sum():,}")
-# A very large limit (999, 9999) is usually a placeholder for "no limit": if one shows here, add it to NO_LIMIT_VALUES
-print("Limit 1 values on claim lines (limit: lines):", df_pol["Limit 1"].value_counts().sort_index().astype(int).to_dict())
+
+# What do the frequency limits count? If the units on one line are often near or above a limit that would allow
+# only a handful of services, the limit is in units: set FREQ_LIMIT_BASIS = "units".
+# A very large limit (999, 9999) is usually a placeholder for "no limit": add it to NO_LIMIT_VALUES.
+limit_check = (
+    df_pol[df_pol["Limit 1"].notna()]
+    .groupby(["Limit 1", "Frequency 1 Value", "Frequency 1 Cd"], dropna=False)
+    .agg(codes=("PROC_CD", "nunique"), lines=("PROC_CD", "size"), providers=(provider_id, "nunique"),
+         median_units_per_line=("QUANTITY_PAID", "median"), max_units_per_line=("QUANTITY_PAID", "max"))
+    .sort_values("lines", ascending=False)
+    .reset_index()
+)
+print(f"\nFrequency limits on claim lines (counted in {FREQ_LIMIT_BASIS}):")
+print(limit_check.head(12).to_string(index=False, float_format="{:g}".format))
 print("Largest quantity limits (limit: lines):", df_pol["Procedure Maximum Occurrence"].value_counts().sort_index().tail(5).astype(int).to_dict())
 
 # COMMAND ----------
@@ -533,15 +568,18 @@ print("Largest quantity limits (limit: lines):", df_pol["Procedure Maximum Occur
 # MAGIC %md
 # MAGIC Rolling-window frequency count
 # MAGIC
-# MAGIC For each (provider, member, proc_cd) line with a limit, count the lines in the trailing window defined by the policy, ending on the service date. A window of N days covers N calendar days including the service date: a 1-per-day limit counts only that day. Both limits in the policy file are checked.
+# MAGIC For each (provider, member, proc_cd) line with a limit, count the lines (or sum the units, per `FREQ_LIMIT_BASIS`) in the trailing window defined by the policy, ending on the service date. A window of N days covers N calendar days including the service date: a 1-per-day limit counts only that day. Both limits in the policy file are checked.
 
 # COMMAND ----------
 
 group_key = [provider_id, "MEMBER_KEY", "PROC_CD"]
-df_pol["rolling_freq_count"], first_in_window = trailing_window_counts(df_pol, "Limit 1", "window_1_days", group_key)
-rolling_freq_count_2, _ = trailing_window_counts(df_pol, "Limit 2", "window_2_days", group_key)
+window_1 = trailing_window_counts(df_pol, "Limit 1", "window_1_days", group_key)
+window_2 = trailing_window_counts(df_pol, "Limit 2", "window_2_days", group_key)
+df_pol["rolling_freq_count"] = window_1[FREQ_LIMIT_BASIS]  # lines or units in the window, per FREQ_LIMIT_BASIS
+rolling_freq_count_2 = window_2[FREQ_LIMIT_BASIS]
+first_in_window = window_1["first_date"]
 
-print(f"Rolling freq stats:\n{df_pol['rolling_freq_count'].describe()}")
+print(f"Rolling freq stats ({FREQ_LIMIT_BASIS} in the window):\n{df_pol['rolling_freq_count'].describe()}")
 
 # COMMAND ----------
 
@@ -614,7 +652,7 @@ days_used = (df_pol["SRV_BEG_CALENDAR_KEY"] - first_in_window).dt.days + 1
 df_pol["pct_window_elapsed"] = (days_used / df_pol["window_1_days"]).clip(lower=0.01, upper=1.0)
 
 velocity = ratio_1 / df_pol["pct_window_elapsed"]
-df_pol["freq_velocity"] = velocity.where(df_pol["rolling_freq_count"] >= 2).replace([np.inf, -np.inf], np.nan).fillna(0).clip(upper=20.0)
+df_pol["freq_velocity"] = velocity.where(window_1["lines"] >= 2).replace([np.inf, -np.inf], np.nan).fillna(0).clip(upper=20.0)
 
 print("Velocity stats (where at least two services in the window):")
 print(df_pol.loc[df_pol["freq_velocity"] > 0, "freq_velocity"].describe())
