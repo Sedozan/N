@@ -40,6 +40,7 @@ N_OUTPUT_FILES = 5
 PAIR_MIN_SUPPORT = 50          # other providers' lines of the procedure needed before a pair is judged
 PAIR_RARE_SHARE = 0.01         # the pair is on under 1% of those lines
 PAIR_MAX_OTHER_PROVIDERS = 1   # and at most one other provider uses it
+PAIR_MIN_MEMBERS = 3           # and the provider bills it for at least this many patients (1 turns this off)
 MIN_PROVIDER_LINES = 30        # lines a provider needs to count toward a peer median
 KEEP_POSITIONAL_PAIR_COLUMNS = False  # True keeps diag_1..4 and diag_proc_pair_1..4 for an un-retrained model
 
@@ -68,6 +69,7 @@ TEXT_COLS = [
 
 # Frequency code to days, for the policy windows
 FREQ_CD_TO_DAYS = {"D": 1, "W": 7, "M": 30, "Y": 365, "L": 99999}
+NO_LIMIT_VALUES = []  # limit values in the policy file that mean "no limit", e.g. [999]; check the file before setting
 
 AGE_GROUPS_MEDICAID = [
     (0, 3, "infants_and_toddlers"),
@@ -239,7 +241,7 @@ peer_group = df[provider_id].map(provider_type.map(PEER_GROUPS).fillna(provider_
 # MAGIC Every diagnosis on a line (DIAG_CD_1 to 4) is paired with the line's procedure code. Each pair gets one number: of the lines OTHER providers bill for that procedure, the share that carry the same diagnosis family (first 3 characters) in the same role (primary = DIAG_CD_1, secondary = the rest).
 # MAGIC
 # MAGIC - Other providers are the provider's peer group when it has at least `PAIR_MIN_SUPPORT` lines of the procedure, otherwise all providers.
-# MAGIC - A pair is rare when the support is there, the share is under `PAIR_RARE_SHARE`, and at most `PAIR_MAX_OTHER_PROVIDERS` other provider uses it.
+# MAGIC - A pair is rare when the support is there, the share is under `PAIR_RARE_SHARE`, at most `PAIR_MAX_OTHER_PROVIDERS` other provider uses it, and the provider bills it for at least `PAIR_MIN_MEMBERS` patients. A diagnosis belongs to the patient: one patient with an unusual diagnosis, seen many times, is not a billing pattern.
 # MAGIC - The pairing runs in a working table (one row per line and diagnosis) that is never saved; the modeling file keeps one row per claim line.
 # MAGIC
 # MAGIC | Column | Level | Meaning |
@@ -264,8 +266,8 @@ proc_lines = df.loc[has_proc, [provider_id, "PROC_CD"]].assign(peer_group=peer_g
 
 # Working table: one row per line x diagnosis. "line" is the row label of df.
 pairs = (
-    df.loc[has_proc, [provider_id, "PROC_CD", "PMT_AMT", *dx_cols]].assign(peer_group=peer_group)
-    .melt(id_vars=[provider_id, "peer_group", "PROC_CD", "PMT_AMT"], value_vars=dx_cols,
+    df.loc[has_proc, [provider_id, "MEMBER_KEY", "PROC_CD", "PMT_AMT", *dx_cols]].assign(peer_group=peer_group)
+    .melt(id_vars=[provider_id, "MEMBER_KEY", "peer_group", "PROC_CD", "PMT_AMT"], value_vars=dx_cols,
           var_name="slot", value_name="dx", ignore_index=False)
     .rename_axis("line").reset_index()
 )
@@ -286,7 +288,10 @@ for col in ["support", "share", "other_providers"]:
 pairs["compared_with"] = np.where(use_peer, "peer group", "all providers")
 enough_support = pairs["support"] >= PAIR_MIN_SUPPORT
 pairs["share"] = pairs["share"].where(enough_support)  # no share without enough lines behind it
-pairs["rare"] = enough_support & (pairs["share"] < PAIR_RARE_SHARE) & (pairs["other_providers"] <= PAIR_MAX_OTHER_PROVIDERS)
+unusual = enough_support & (pairs["share"] < PAIR_RARE_SHARE) & (pairs["other_providers"] <= PAIR_MAX_OTHER_PROVIDERS)
+pairs["patients"] = pairs.groupby(pair_key)["MEMBER_KEY"].transform("nunique")
+pairs["rare"] = unusual & (pairs["patients"] >= PAIR_MIN_MEMBERS)
+unusual_primary_lines = int((unusual & (pairs["role"] == "primary")).sum())
 
 # Back to one row per claim line
 primary = pairs[pairs["role"] == "primary"].set_index("line")
@@ -320,6 +325,7 @@ rare_pair_evidence = (
     .groupby([provider_id, "role", "dx3", "PROC_CD"])
     .agg(
         lines=("line", "size"),
+        patients=("patients", "first"),
         paid=("PMT_AMT", "sum"),
         diag_codes=("dx", lambda s: ", ".join(sorted(s.unique()))),
         share_other_providers=("share", "first"),
@@ -336,8 +342,13 @@ rare_pair_evidence.to_csv(f"{DATA_ROOT}/{prefix}_rare_diag_proc_pairs.csv", inde
 
 print(f"Pairs scored: {len(pairs):,} from {has_proc.sum():,} lines "
       f"({(pairs['compared_with'] == 'peer group').mean():.0%} against the peer group)")
-print(f"Lines with a rare primary pair: {df['primary_pair_rare'].sum():,} | with a rare secondary pair: {df['any_rare_secondary'].sum():,}")
-print(f"Providers with any rare pair: {rare_pair_evidence[provider_id].nunique():,}")
+# Calibration check: rare pairs should sit on a small share of lines and concentrate in few providers
+rare_share = pair_provider["pct_lines_rare_primary_pair"]
+print(f"Lines with a primary pair unusual among peers: {unusual_primary_lines:,}; "
+      f"billed for {PAIR_MIN_MEMBERS}+ patients (rare): {df['primary_pair_rare'].sum():,} ({df['primary_pair_rare'].mean():.1%} of lines)")
+print(f"Lines with a rare secondary pair: {df['any_rare_secondary'].sum():,} ({df['any_rare_secondary'].mean():.1%} of lines)")
+print(f"Providers with any rare pair: {rare_pair_evidence[provider_id].nunique():,} of {len(pair_provider):,} | "
+      f"with 10%+ of lines on rare primary pairs: {(rare_share >= 0.10).sum():,} | with 25%+: {(rare_share >= 0.25).sum():,}")
 del pairs, primary, secondary
 
 # COMMAND ----------
@@ -493,6 +504,9 @@ policy_df["PROC_CD"] = policy_df["PROC_CD"].astype(str).str.strip()
 for col in ["Procedure Maximum Occurrence", "Limit 1", "Frequency 1 Value", "Limit 2", "Frequency 2 Value"]:
     policy_df[col] = pd.to_numeric(policy_df[col], errors="coerce")
 
+for col in ["Procedure Maximum Occurrence", "Limit 1", "Limit 2"]:
+    policy_df[col] = policy_df[col].where(~policy_df[col].isin(NO_LIMIT_VALUES))
+
 policy_df["window_1_days"] = policy_df["Frequency 1 Cd"].map(FREQ_CD_TO_DAYS) * policy_df["Frequency 1 Value"]
 policy_df["window_2_days"] = policy_df["Frequency 2 Cd"].map(FREQ_CD_TO_DAYS) * policy_df["Frequency 2 Value"]
 
@@ -510,6 +524,9 @@ df_pol = df_merged.merge(policy_df[policy_cols], on="PROC_CD", how="left", valid
 print(f"Rows: {len(df_pol):,}")
 print(f"Rows with Limit 1: {df_pol['Limit 1'].notna().sum():,}")
 print(f"Rows with Limit 2: {df_pol['Limit 2'].notna().sum():,}")
+# A very large limit (999, 9999) is usually a placeholder for "no limit": if one shows here, add it to NO_LIMIT_VALUES
+print("Limit 1 values on claim lines (limit: lines):", df_pol["Limit 1"].value_counts().sort_index().astype(int).to_dict())
+print("Largest quantity limits (limit: lines):", df_pol["Procedure Maximum Occurrence"].value_counts().sort_index().tail(5).astype(int).to_dict())
 
 # COMMAND ----------
 

@@ -4,7 +4,13 @@
 # MAGIC
 # MAGIC Proportion-based z-scores across billing dimensions (quantity, procedure code, diagnosis, modifiers) flag providers whose billing mix departs from their peers; claim-line z-scores flag lines with unusual quantities.
 # MAGIC
-# MAGIC **Peers** are providers in the same peer group (mapped from SProv_Type) with at least `minimum_visit` lines in the comparison group. A peer who never bills a code counts as a share of 0.
+# MAGIC **Peers** are the other providers in the same peer group (mapped from SProv_Type) with at least `minimum_visit` lines in the comparison group. A provider is never part of its own baseline.
+# MAGIC
+# MAGIC Each share is scored one of two ways (column `ScoreBasis` in the outlier files):
+# MAGIC - **peers who bill it**: at least `min_providers_per_code` peers bill the code. The provider's share is compared with the shares of those peers. Specializing in a code that other specialists also bill heavily is not an outlier.
+# MAGIC - **rare among peers**: fewer peers than that bill it, so there is no peer spread to measure against. It gets the top score when it is at least `rare_min_share` of the provider's lines, and no score otherwise. Used for procedure codes, quantities and modifiers; not for diagnoses.
+# MAGIC
+# MAGIC Each scoring call prints how many rows it scored and flagged. A healthy run flags a few percent of scored rows.
 # MAGIC
 # MAGIC Output files and column names are unchanged from the previous version; the outlier files and the provider summary gain excess-lines and excess-paid columns.
 
@@ -40,6 +46,8 @@ provider_id = "SProv_ID"
 minimum_visit = 30          # lines a provider needs in the comparison group to be scored and to count as a peer
 min_providers_per_code = 5  # eligible peers needed in the group (peers who never bill the code count)
 min_code_count = 5          # lines a provider needs with a code before its share is scored
+min_std = 0.02              # floor on the peer spread: a share under about 6 points above the peer mean cannot flag
+rare_min_share = 0.10       # a code fewer than min_providers_per_code peers bill is scored only at this share or more
 zscore_cap = 10.0           # winsorize z-scores to [-cap, cap]; classes use the raw score
 DIAG_COL = "DIAG_CD_1"      # "diag_root_1" compares diagnosis families instead of exact codes
 
@@ -102,20 +110,31 @@ def compute_proportion_zscore(
     minimum_visit=30,
     min_providers_per_code=5,
     min_code_count=5,
+    min_std=0.02,
+    rare_min_share=0.10,
     zscore_cap=10.0,
     outlier_threshold=2.99,
 ):
     """
-    For each peer group and category: what share of provider X's lines use code Y, and how does that
-    compare with every eligible peer, including peers who never use Y (share 0)?
+    For each peer group and category: what share of provider X's lines use code Y, and is that unusual
+    next to the other providers in the group?
 
-    Eligible peer: at least `minimum_visit` lines in the category. Smaller providers are neither scored
-    nor part of the baseline: their shares swing between 0 and 1 and inflate the spread.
+    Peers: the OTHER providers in the peer group with at least `minimum_visit` lines in the category.
+    The provider itself is left out of its own baseline, and smaller providers are neither scored nor
+    counted as peers (their shares swing between 0 and 1).
+
+    Two cases:
+      peers who bill it   at least `min_providers_per_code` peers bill Y: z = (share - their mean share) / their spread,
+                          with the spread floored at `min_std`. Peers who never bill Y are not counted as zeros:
+                          that would make every ordinary user of a code few peers bill look extreme.
+      rare among peers    fewer peers bill Y: no spread to measure against. Scored `zscore_cap` when Y is at
+                          least `rare_min_share` of the provider's lines, otherwise not scored.
+                          `rare_min_share=None` turns this case off.
 
     Returns:
-        all_providers_df  one row per provider x code: share, peer mean and spread, z-score,
+        all_providers_df  one row per provider x code: share, peer baseline, score, ScoreBasis,
                           lines above the peer share and the amount paid on them
-        outliers_df       rows with z > outlier_threshold
+        outliers_df       rows with score > outlier_threshold
     """
     keys = [peer_col, category_col]
     prov_keys = keys + [provider_id]
@@ -133,44 +152,65 @@ def compute_proportion_zscore(
     )
     counts["Proportion"] = counts["CodeCount"] / counts["TotalVisits"]
 
-    # Peer baseline over eligible providers; a peer with no line for the code adds 0 to the sums
-    n_peers = totals[totals["TotalVisits"] >= minimum_visit].groupby(keys).size().rename("n_peers").reset_index()
-    code_stats = (
+    # Group totals over eligible providers; the provider's own share is subtracted below
+    n_eligible = totals[totals["TotalVisits"] >= minimum_visit].groupby(keys).size().rename("n_eligible").reset_index()
+    users = (
         counts[counts["TotalVisits"] >= minimum_visit]
         .assign(Proportion_sq=lambda d: d["Proportion"] ** 2)
         .groupby(keys + [code_col])
-        .agg(n_providers=(provider_id, "nunique"), sum_p=("Proportion", "sum"), sum_p2=("Proportion_sq", "sum"))
+        .agg(n_users=("Proportion", "size"), sum_p=("Proportion", "sum"), sum_p2=("Proportion_sq", "sum"))
         .reset_index()
-        .merge(n_peers, on=keys)
     )
-    n = code_stats["n_peers"]
-    code_stats["AvgProportion"] = code_stats["sum_p"] / n
-    variance = (code_stats["sum_p2"] - n * code_stats["AvgProportion"] ** 2) / (n - 1)
-    code_stats["StdProportion"] = np.sqrt(variance.clip(lower=0)).where(n > 1)
-    counts = counts.merge(code_stats.drop(columns=["sum_p", "sum_p2"]), on=keys + [code_col], how="left")
+    counts = counts.merge(n_eligible, on=keys, how="left").merge(users, on=keys + [code_col], how="left")
+    group_cols = ["n_eligible", "n_users", "sum_p", "sum_p2"]
+    counts[group_cols] = counts[group_cols].fillna(0)
 
-    valid = (
-        (counts["TotalVisits"] >= minimum_visit)
-        & (counts["n_peers"] >= min_providers_per_code)
-        & (counts["CodeCount"] >= min_code_count)
-        & (counts["StdProportion"] > 1e-9)
-    )
+    own = (counts["TotalVisits"] >= minimum_visit).astype(int)
+    share = counts["Proportion"]
+    n_peers = counts["n_eligible"] - own              # other eligible providers in the group
+    n_users = counts["n_users"] - own                 # of those, the ones who bill this code
+    sum_others = counts["sum_p"] - own * share
+    sum_sq_others = counts["sum_p2"] - own * share ** 2
+    mean_users = sum_others / n_users.where(n_users > 0)
+    var_users = (sum_sq_others - n_users * mean_users ** 2) / (n_users - 1).where(n_users > 1)
+    std_users = np.sqrt(var_users.clip(lower=0))
+
+    scorable = (own == 1) & (counts["CodeCount"] >= min_code_count) & (n_peers >= min_providers_per_code)
+    common = scorable & (n_users >= min_providers_per_code)
+    rare = scorable & ~common & (share >= (rare_min_share if rare_min_share is not None else np.inf))
+
     counts[score_name] = np.nan
-    counts.loc[valid, score_name] = ((counts["Proportion"] - counts["AvgProportion"]) / counts["StdProportion"])[valid]
+    counts.loc[common, score_name] = ((share - mean_users) / std_users.clip(lower=min_std))[common]
+    counts.loc[rare, score_name] = zscore_cap
     counts[score_name] = counts[score_name].clip(-zscore_cap, zscore_cap)
+    counts["ScoreBasis"] = np.select([common, rare], ["peers who bill it", "rare among peers"], "not scored")
+
+    # Baseline shown next to the score: peers who bill it, or (for a rare code) all peers, most of whom bill none
+    enough_users = n_users >= min_providers_per_code
+    counts["AvgProportion"] = mean_users.where(enough_users, sum_others / n_peers.where(n_peers > 0))
+    counts["StdProportion"] = std_users.where(enough_users)
+    counts["n_providers"] = n_users
+    counts["n_peers"] = n_peers
 
     # Lines above the peer share and the amount paid on them. An upper bound on exposure:
     # most of those lines would have been billed as something else, not dropped.
-    counts["ExcessLines"] = ((counts["Proportion"] - counts["AvgProportion"]) * counts["TotalVisits"]).clip(lower=0)
+    counts["ExcessLines"] = ((share - counts["AvgProportion"]) * counts["TotalVisits"]).clip(lower=0)
     counts["ExcessPaid"] = counts["ExcessLines"] * counts["CodePaid"] / counts["CodeCount"]
 
     counts["SProv_Name"] = counts[provider_id].map(df.groupby(provider_id)["SProv_Name"].first())
     counts = counts[[
         provider_id, "SProv_Name", code_col, "CodeCount", "TotalVisits", "TotalAmountPaid", "Proportion",
-        "AvgProportion", "StdProportion", "n_providers", score_name, category_col, peer_col, "n_peers",
+        "AvgProportion", "StdProportion", "n_providers", score_name, "ScoreBasis", category_col, peer_col, "n_peers",
         "CodePaid", "ExcessLines", "ExcessPaid",
     ]]
     outliers = counts[counts[score_name] > outlier_threshold].sort_values([provider_id, score_name], ascending=[True, False])
+
+    # Calibration check: a healthy run flags a few percent of scored rows, not most of them
+    scored = counts[score_name].notna().sum()
+    by_basis = outliers["ScoreBasis"].value_counts()
+    print(f"  {score_name}: scored {scored:,} provider x code rows; flagged {len(outliers):,} ({len(outliers) / max(scored, 1):.1%}) "
+          f"= {by_basis.get('peers who bill it', 0):,} above peers who bill it + {by_basis.get('rare among peers', 0):,} rare among peers; "
+          f"{outliers[provider_id].nunique():,} providers")
     return counts, outliers
 
 # COMMAND ----------
@@ -199,7 +239,11 @@ df["peer_group"] = df[provider_id].map(provider_type.map(PEER_GROUPS).fillna(pro
 category_of_code = df.drop_duplicates("PROC_CD").set_index("PROC_CD")["proc_cd_category"]
 
 print(f"Loaded {len(df):,} claims from {df[provider_id].nunique():,} providers")
-print(df.groupby("peer_group")[provider_id].nunique().rename("providers").to_string())
+providers_per_group = df.groupby("peer_group")[provider_id].nunique().rename("providers")
+print(providers_per_group.to_string())
+too_small = providers_per_group[providers_per_group <= min_providers_per_code]
+if len(too_small):
+    print(f"Peer groups too small to score (review these providers directly): {', '.join(too_small.index)}")
 
 # COMMAND ----------
 
@@ -215,7 +259,8 @@ print(df.groupby("peer_group")[provider_id].nunique().rename("providers").to_str
 df_all_providers_qty, _ = compute_proportion_zscore(
     df, code_col="QUANTITY_PAID", score_name="qtyproportionzscore", category_col="PROC_CD",
     provider_id=provider_id, minimum_visit=minimum_visit, min_providers_per_code=min_providers_per_code,
-    min_code_count=min_code_count, zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
+    min_code_count=min_code_count, min_std=min_std, rare_min_share=rare_min_share,
+    zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
 )
 
 # Peer median quantity per code: median of provider medians, so one large provider cannot move it
@@ -260,7 +305,8 @@ print(f"Qty outliers: {len(qty_outliers):,}")
 provider_proccode_counts, _ = compute_proportion_zscore(
     df.assign(all_lines="all"), code_col="PROC_CD", score_name="proccodeproportionzscore", category_col="all_lines",
     provider_id=provider_id, minimum_visit=minimum_visit, min_providers_per_code=min_providers_per_code,
-    min_code_count=min_code_count, zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
+    min_code_count=min_code_count, min_std=min_std, rare_min_share=rare_min_share,
+    zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
 )
 provider_proccode_counts = (
     provider_proccode_counts.drop(columns="all_lines")
@@ -283,10 +329,14 @@ print(f"Proc code outliers: {len(proccode_outliers):,}")
 
 # COMMAND ----------
 
+# No "rare among peers" score for diagnoses: there are thousands of codes, so a diagnosis few peers use is
+# ordinary (coding detail, patient mix). Unusual diagnosis and procedure pairings are scored in
+# create_a_modeling_file (primary_pair_rare), with stricter rules.
 df_all_providers_diag, diag_outliers = compute_proportion_zscore(
     df, code_col=DIAG_COL, score_name="diagcodeproportionzscore",
     provider_id=provider_id, minimum_visit=minimum_visit, min_providers_per_code=min_providers_per_code,
-    min_code_count=min_code_count, zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
+    min_code_count=min_code_count, min_std=min_std, rare_min_share=None,
+    zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
 )
 diag_outliers.to_csv(f"{DATA_ROOT}/{prefix}_diagcode_proportion_outliers.csv", index=False)
 
@@ -302,7 +352,8 @@ print(f"Diag code outliers: {len(diag_outliers):,}")
 df_all_providers_modifiers, mod_outliers = compute_proportion_zscore(
     df, code_col="proc_mod_grouped", score_name="modcodeproportionzscore",
     provider_id=provider_id, minimum_visit=minimum_visit, min_providers_per_code=min_providers_per_code,
-    min_code_count=min_code_count, zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
+    min_code_count=min_code_count, min_std=min_std, rare_min_share=rare_min_share,
+    zscore_cap=zscore_cap, outlier_threshold=outlier_threshold,
 )
 mod_outliers.to_csv(f"{DATA_ROOT}/{prefix}_modcode_proportion_outliers.csv", index=False)
 
