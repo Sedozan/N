@@ -1,16 +1,5 @@
-from functools import reduce
-from pyspark.sql import functions as F
-
-tbls = sorted(r.tableName for r in spark.sql(
-    "SHOW TABLES IN main.sedo LIKE 'medicaid_ncci_edit*'").collect())
-for t in tbls:
-    df = spark.table(f"main.sedo.{t}")
-    cols = [c for c, typ in df.dtypes if typ == "string"]
-    if not cols:
-        continue
-    hits = df.filter(reduce(lambda a, b: a | b,
-                            [F.trim(F.col(c)) == "S9480" for c in cols]))
-    n = hits.count()
-    if n:
-        print(t, n)
-        hits.show(50, truncate=False)
+lines = train_df[provider_id].astype(str).value_counts()
+n = provider_features[provider_id].astype(str).map(lines)
+rho = provider_features.drop(columns=provider_id).corrwith(n, method="spearman")
+print((rho > 0.5).sum(), "of", len(rho), "features rise with line count")
+print(rho.sort_values(ascending=False).head(15))
