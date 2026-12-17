@@ -5,7 +5,7 @@
 # MAGIC Train and save the provider-perspective models: Isolation Forest, One-Class SVM, KMeans and an autoencoder. LOF is fitted at scoring time.
 # MAGIC
 # MAGIC Needs the Dec 2026 `score_helper.py` (peer-relative provider features). The helper calls, artifact names and scoring calls are the same as before; what changed:
-# MAGIC - **Features** are rates and shares placed against the provider's peer group, shrunk for providers with few lines. They are already on one scale, so `scale_features` is called with `already_scaled=True` and the saved scaler leaves them as they are.
+# MAGIC - **Features** are rates and shares placed against the provider's peer group, discounted for the number of lines behind them. They are already on one scale, so `scale_features` is called with `already_scaled=True` and the saved scaler leaves them as they are.
 # MAGIC - **Models are fitted on providers with at least `MIN_FIT_LINES` lines.** Every provider is still scored. Smaller providers are measured too loosely to define what normal looks like.
 # MAGIC - **KMeans and the autoencoder are sized to the number of providers they are fitted on** (a few hundred). KMeans centroids describe the bulk of providers; the autoencoder is one hidden layer each side of the bottleneck, seeded, with random validation rows.
 # MAGIC - Existing artifacts for this version are copied to a backup folder before anything is overwritten. Models trained before this change cannot be scored with the new helper (it says so); retrain first.
@@ -55,7 +55,7 @@ infix = "provider"
 file_title = f"{prefix}_{infix}"
 
 start_date = "2023-11-01"
-end_date = "2025-08-31"
+end_date = "2026-04-30"
 if_anomaly_threshold = -0.005
 
 provider_id = "SProv_ID"
@@ -340,6 +340,7 @@ print(f"  AE trained. Input dim: {input_dim}; {autoencoder.count_params():,} wei
 # MAGIC Scores for every provider in the training window (higher is more unusual). Read:
 # MAGIC - **Size**: the top 5% should not be mostly the largest providers, nor mostly providers under `MIN_FIT_LINES` lines.
 # MAGIC - **Agreement**: models that agree above about 0.9 are close to one model counted several times.
+# MAGIC - **Size bands**: from `MIN_FIT_LINES` lines up, the typical distance should be about level from band to band. If it climbs steadily with size, small providers are discounted too much: lower `SHRINK_LINES` in `score_helper.py`. If it falls, raise it.
 # MAGIC - **Features behind the top 5%**: the feature with the largest distance from the peer baseline for each top provider. One feature or one place of service dominating the list is worth a look.
 # MAGIC - **The top 15 table**: each provider's three largest distances, with the unscaled value and the peer median.
 
@@ -383,8 +384,23 @@ names = np.asarray(feature_names)
 largest_feature = pd.Series(names[np.abs(X_all[top_overall]).argmax(axis=1)])
 print(f"\nFeature with the largest distance from the peer baseline, for each of the top {n_top} providers by average rank (top 10):")
 print(largest_feature.value_counts().head(10).to_string())
-print("\nPeer group of the top providers:")
-print(pd.Series(provider_peer_group[top_overall]).value_counts().head(8).to_string())
+top_groups = pd.Series(provider_peer_group[top_overall]).value_counts()
+fitted_groups = pd.Series(provider_peer_group[fit_rows]).value_counts()
+print(f"\nPeer group of the top providers (all groups together: {n_top / fit_rows.sum():.0%} of fitted providers):")
+print(pd.DataFrame({"in the top": top_groups, "as a share of the group's fitted providers": top_groups / fitted_groups.reindex(top_groups.index)})
+      .head(8).to_string(float_format="{:.0%}".format))
+
+in_top = np.zeros(len(provider_lines), dtype=bool)
+in_top[top_overall] = True
+by_band = pd.DataFrame({
+    "lines": pd.cut(provider_lines, [0, MIN_FIT_LINES - 1, 99, 299, 999, np.inf],
+                    labels=[f"under {MIN_FIT_LINES}", f"{MIN_FIT_LINES} to 99", "100 to 299", "300 to 999", "1,000+"]),
+    "distance": np.sqrt((X_all ** 2).mean(axis=1)),
+    "top": in_top,
+}).groupby("lines", observed=True)
+print("\nSize bands:")
+print(pd.DataFrame({"providers": by_band.size(), "typical distance (median)": by_band["distance"].median(),
+                    f"share in the top {TOP_SHARE:.0%}": by_band["top"].mean()}).to_string(float_format="{:.2f}".format))
 
 values_by_id = provider_values.set_index(provider_id)
 peer_median = provider_values[fit_rows].groupby("peer_group")[[c for c in feature_names if c in provider_values]].median()

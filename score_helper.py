@@ -272,8 +272,8 @@ def load_artifacts(path):
 #   1. rates and shares, not counts, so a short scoring window reads like the longer training window;
 #   2. each value is placed against the provider's peer group (median and spread of training providers
 #      with at least MIN_REFERENCE_LINES lines; see _fit_provider_reference for small peer groups);
-#   3. the distance from the peer baseline is capped at Z_CAP, then shrunk for providers with few lines
-#      (a provider with SHRINK_LINES lines can show at most half the cap).
+#   3. the distance from the peer baseline is capped at Z_CAP, then discounted for the number of lines behind it
+#      (see _size_weight): a rate measured on few lines is noisier, so the same distance is weaker evidence.
 # Size itself (lines, lines per month) is not a feature: it is saved with the provider values for review.
 # The baselines are fitted once, in training, and reused at scoring.
 
@@ -292,14 +292,16 @@ ALL_PROVIDERS = 'all providers'
 PROVIDER_CONTEXT_ROOTS = ['GENDER', 'METRO_RURAL', 'RESERVATION_IND', 'patient_age_group_medicaid']
 
 MIN_REFERENCE_LINES = 30   # lines a provider needs in the training window to count toward a peer baseline
-MIN_PEERS = 20             # providers a peer group needs for a baseline of its own (median and spread)
+MIN_PEERS = 50             # providers a peer group needs for a baseline of its own (median and spread)
 MIN_PEERS_CENTER = 5       # with fewer than MIN_PEERS but at least this many: own median, spread of all providers
-SHRINK_LINES = 30          # a provider with this many lines keeps half of its distance from the baseline
+SHRINK_LINES = 30          # lines at which a provider's own sampling noise is taken to equal the peer spread
+LOG_SPREAD_FLOOR = 0.15    # smallest peer spread for a log-scale measure (1.57 times the peer median = 3)
 Z_CAP = 6.0                # largest distance from the baseline a single feature can show
 Z_CAP_MIX = 3.0            # same, for the category-mix features (place of service, procedure category, ...):
                            # an unusual mix alone should not outweigh an unusual billing intensity
 MIN_LEVEL_MEAN_SHARE = 0.03   # a category level is its own feature when it holds this share of a baseline provider's
 MIN_LEVEL_GROUP_SHARE = 0.10  # lines on average, or this share within one peer group; other levels are summed
+MIN_LEVEL_GROUP_PEERS = 20    # baseline providers a peer group needs for that second rule
 LEVEL_SPREAD_FLOOR = 0.05  # smallest peer spread used for a level share (a share 15 points off the median = 3)
 RATIO_LIMIT = 10.0         # a line's units or paid amount counts as at most this many times (or 1/this) the usual
 MIN_CODE_LINES = 20        # training lines a procedure code needs for a "usual units / usual paid" reference
@@ -343,7 +345,7 @@ def _level_shares(shares, root, raw, context, mode, artifacts, baseline, peer_gr
         pool_group = peer_group.loc[pool.index]
         keep = pool.mean() >= MIN_LEVEL_MEAN_SHARE
         for name, members in pool.groupby(pool_group):
-            if len(members) >= MIN_PEERS:
+            if len(members) >= MIN_LEVEL_GROUP_PEERS:
                 keep = keep | (members.mean() >= MIN_LEVEL_GROUP_SHARE)
         kept_levels[root] = [c for c in shares.columns if keep[c] and not c.endswith('_nan')]
     kept = [c for c in kept_levels.get(root, []) if c in shares.columns]
@@ -408,7 +410,7 @@ def _fit_provider_reference(values, peer_group, baseline, level_features=()):
     """
     def spread_floor(feature):
         if feature in PROVIDER_LOG_FEATURES:
-            return 0.05
+            return LOG_SPREAD_FLOOR
         if feature.endswith('_pmi_mean'):
             return 0.10
         if feature in level_features:
@@ -441,8 +443,23 @@ def _fit_provider_reference(values, peer_group, baseline, level_features=()):
             'group_sizes': pool.groupby(peer_group.loc[pool.index]).size().to_dict(), 'baseline_kind': kind}
 
 
+def _size_weight(lines):
+    """
+    Discount for the number of lines behind a provider's rates.
+
+    sqrt(lines / (lines + SHRINK_LINES)): a provider's measured rate varies around the peer median by the peer
+    spread plus its own sampling noise, which falls as lines grow. Dividing by the total keeps a provider with
+    ordinary behavior equally likely to look unusual at any size. (lines / (lines + SHRINK_LINES), used before,
+    discounts small providers twice and ties the score to size.)
+    Below MIN_REFERENCE_LINES the weight also fades toward zero: those providers are not part of any baseline
+    and are scored only so that nothing is missing from the output.
+    """
+    lines = np.asarray(lines, dtype=float)
+    return np.sqrt(lines / (lines + SHRINK_LINES)) * np.minimum(1.0, lines / MIN_REFERENCE_LINES)
+
+
 def _apply_provider_reference(values, peer_group, lines, reference):
-    """Distance from the peer baseline, capped, then shrunk for providers with few lines."""
+    """Distance from the peer baseline, capped, then discounted for the number of lines (see _size_weight)."""
     group = peer_group.where(peer_group.isin(reference['center'].index), ALL_PROVIDERS)
     features = list(reference['center'].columns)
     values = values.reindex(columns=features)
@@ -451,7 +468,7 @@ def _apply_provider_reference(values, peer_group, lines, reference):
     cap = reference.get('cap', pd.Series(Z_CAP, index=features)).reindex(features).fillna(Z_CAP).to_numpy()
     z = (values.to_numpy(dtype=float) - center) / scale
     z = np.nan_to_num(z, nan=0.0, posinf=Z_CAP, neginf=-Z_CAP)                # not measurable = at the baseline
-    weight = (lines / (lines + SHRINK_LINES)).to_numpy()[:, None]
+    weight = _size_weight(lines.to_numpy())[:, None]
     return pd.DataFrame(np.clip(z, -cap, cap) * weight, index=values.index, columns=features)
 
 
