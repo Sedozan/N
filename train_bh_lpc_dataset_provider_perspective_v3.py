@@ -200,6 +200,7 @@ fit_rows = provider_lines >= MIN_FIT_LINES
 print(f"Providers: {len(F):,}; with {MIN_FIT_LINES}+ lines (used to fit the models): {fit_rows.sum():,} ({fit_rows.mean():.0%}); "
       f"median lines {np.median(provider_lines):.0f}, largest {provider_lines.max():,.0f}")
 print(f"Upstream features found in the training files: {artifacts.get('provider_upstream_features', [])}")
+print(f"Category levels kept as their own feature: { {root: len(levels) for root, levels in artifacts.get('provider_kept_levels', {}).items()} }")
 
 reference = artifacts["provider_reference"]
 group_table = pd.DataFrame({
@@ -216,14 +217,13 @@ varying = [c for c in feature_names if c not in constant]
 duplicated = F[varying].T.duplicated(keep=False)
 print(f"Features identical to another feature: {list(duplicated[duplicated].index)}")
 
-cap = float(F.abs().max().max())
 spread = pd.DataFrame({
     "std (fitted providers)": F[fit_rows].std(),
     "share above 3": (F[fit_rows] > 3).mean(),
     "share below -3": (F[fit_rows] < -3).mean(),
-    "share at the cap": (F[fit_rows].abs() >= cap - 1e-9).mean(),
+    "share beyond 4.5": (F[fit_rows].abs() > 4.5).mean(),
 })
-print(f"\nSpread of the features among fitted providers (1.0 = the peer spread; cap {cap:.0f}). The 12 widest:")
+print("\nSpread of the features among fitted providers (1.0 = the peer spread). The 12 widest:")
 print(spread.sort_values("share above 3", ascending=False).head(12).to_string(float_format="{:.3f}".format))
 
 # COMMAND ----------

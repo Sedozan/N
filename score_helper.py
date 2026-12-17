@@ -272,7 +272,8 @@ def load_artifacts(path):
 #   1. rates and shares, not counts, so a short scoring window reads like the longer training window;
 #   2. each value is placed against the provider's peer group (median and spread of training providers
 #      with at least MIN_REFERENCE_LINES lines; see _fit_provider_reference for small peer groups);
-#   3. the distance from the peer baseline is shrunk for providers with few lines and capped at Z_CAP.
+#   3. the distance from the peer baseline is capped at Z_CAP, then shrunk for providers with few lines
+#      (a provider with SHRINK_LINES lines can show at most half the cap).
 # Size itself (lines, lines per month) is not a feature: it is saved with the provider values for review.
 # The baselines are fitted once, in training, and reused at scoring.
 
@@ -297,7 +298,10 @@ SHRINK_LINES = 30          # a provider with this many lines keeps half of its d
 Z_CAP = 6.0                # largest distance from the baseline a single feature can show
 Z_CAP_MIX = 3.0            # same, for the category-mix features (place of service, procedure category, ...):
                            # an unusual mix alone should not outweigh an unusual billing intensity
-MIN_LEVEL_SHARE = 0.10     # a category level is its own feature when this share of baseline providers use it
+MIN_LEVEL_MEAN_SHARE = 0.03   # a category level is its own feature when it holds this share of a baseline provider's
+MIN_LEVEL_GROUP_SHARE = 0.10  # lines on average, or this share within one peer group; other levels are summed
+LEVEL_SPREAD_FLOOR = 0.05  # smallest peer spread used for a level share (a share 15 points off the median = 3)
+RATIO_LIMIT = 10.0         # a line's units or paid amount counts as at most this many times (or 1/this) the usual
 MIN_CODE_LINES = 20        # training lines a procedure code needs for a "usual units / usual paid" reference
 UPSTREAM_OUTLIER_Z = 2.99  # same threshold as analyze_patterns_for_overuse
 
@@ -323,16 +327,25 @@ def _as_flag(series):
     return pd.to_numeric(series.replace({True: 1, False: 0, 'True': 1, 'False': 0}), errors='coerce')
 
 
-def _level_shares(shares, root, raw, context, mode, artifacts, baseline):
-    """Category shares for one hot-encoded root: frequent levels keep their own column, the rest are summed."""
+def _level_shares(shares, root, raw, context, mode, artifacts, baseline, peer_group):
+    """
+    Category shares for one hot-encoded root. A level keeps its own column when it carries real weight among
+    the baseline providers (see MIN_LEVEL_MEAN_SHARE); the other levels are summed into {root}_other_levels.
+    "Used at least once by many providers" is not enough: a large provider touches every level.
+    """
     if root in PROVIDER_CONTEXT_ROOTS:
         for col in shares.columns:
             context[col] = shares[col]
         return
     kept_levels = artifacts.setdefault('provider_kept_levels', {})
     if mode == 'train':
-        used_by = (shares.loc[baseline] > 0).mean() if baseline.any() else (shares > 0).mean()
-        kept_levels[root] = [c for c in shares.columns if used_by[c] >= MIN_LEVEL_SHARE and not c.endswith('_nan')]
+        pool = shares.loc[baseline] if baseline.any() else shares
+        pool_group = peer_group.loc[pool.index]
+        keep = pool.mean() >= MIN_LEVEL_MEAN_SHARE
+        for name, members in pool.groupby(pool_group):
+            if len(members) >= MIN_PEERS:
+                keep = keep | (members.mean() >= MIN_LEVEL_GROUP_SHARE)
+        kept_levels[root] = [c for c in shares.columns if keep[c] and not c.endswith('_nan')]
     kept = [c for c in kept_levels.get(root, []) if c in shares.columns]
     for col in kept:
         raw[col] = shares[col]
@@ -384,7 +397,7 @@ def _provider_pair_features(df, pid, pair_col, component_cols, mode, artifacts,
     return out
 
 
-def _fit_provider_reference(values, peer_group, baseline):
+def _fit_provider_reference(values, peer_group, baseline, level_features=()):
     """
     Median and spread of every feature among the baseline providers.
         peer group with MIN_PEERS or more baseline providers: own median, own spread
@@ -398,7 +411,9 @@ def _fit_provider_reference(values, peer_group, baseline):
             return 0.05
         if feature.endswith('_pmi_mean'):
             return 0.10
-        return 0.02                                          # shares and rates between 0 and 1
+        if feature in level_features:
+            return LEVEL_SPREAD_FLOOR                        # shares of a category level
+        return 0.02                                          # other rates between 0 and 1
 
     def spread_of(members, fallback):
         mad = (members - members.median()).abs().median() * 1.4826
@@ -427,7 +442,7 @@ def _fit_provider_reference(values, peer_group, baseline):
 
 
 def _apply_provider_reference(values, peer_group, lines, reference):
-    """Distance from the peer baseline, shrunk for providers with few lines and capped."""
+    """Distance from the peer baseline, capped, then shrunk for providers with few lines."""
     group = peer_group.where(peer_group.isin(reference['center'].index), ALL_PROVIDERS)
     features = list(reference['center'].columns)
     values = values.reindex(columns=features)
@@ -437,7 +452,7 @@ def _apply_provider_reference(values, peer_group, lines, reference):
     z = (values.to_numpy(dtype=float) - center) / scale
     z = np.nan_to_num(z, nan=0.0, posinf=Z_CAP, neginf=-Z_CAP)                # not measurable = at the baseline
     weight = (lines / (lines + SHRINK_LINES)).to_numpy()[:, None]
-    return pd.DataFrame(np.clip(z * weight, -cap, cap), index=values.index, columns=features)
+    return pd.DataFrame(np.clip(z, -cap, cap) * weight, index=values.index, columns=features)
 
 
 def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
@@ -480,7 +495,7 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
     sums = encoded.groupby(pid.to_numpy()).sum().reindex(providers)
     for root, levels in zip(ohe_columns, encoder.categories_):
         cols = [f'{root}_{level}' for level in levels]
-        _level_shares(sums[cols].div(lines, axis=0), root, raw, context, mode, artifacts, baseline)
+        _level_shares(sums[cols].div(lines, axis=0), root, raw, context, mode, artifacts, baseline, peer_group)
     del encoded, sums
     gc.collect()
     mix_features = list(raw.columns)
@@ -494,7 +509,7 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
         artifacts['line_item_encoder'] = line_enc
     visit_rows = visit_pid.value_counts().reindex(providers)
     _level_shares(line_encoded.groupby(visit_pid.to_numpy()).sum().reindex(providers).div(visit_rows, axis=0),
-                  'line_item_cnt', raw, context, mode, artifacts, baseline)
+                  'line_item_cnt', raw, context, mode, artifacts, baseline, peer_group)
 
     # Step 3: how often a patient is seen in a week and in a month
     df_visit = df[[provider_id, 'MEMBER_KEY', 'weekly_provider_visit_count', 'monthly_provider_visit_count',
@@ -508,7 +523,9 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
     count_shares = count_encoded.groupby(count_pid.to_numpy()).sum().reindex(providers).div(count_pid.value_counts().reindex(providers), axis=0)
     for root in count_cols:
         _level_shares(count_shares[[c for c in count_shares.columns if c.startswith(root + '_')]],
-                      root, raw, context, mode, artifacts, baseline)
+                      root, raw, context, mode, artifacts, baseline, peer_group)
+
+    level_features = set(raw.columns)
 
     # Step 4: intensity, as rates that do not depend on the length of the window
     service_date = pd.to_datetime(df['SRV_BEG_CALENDAR_KEY'], errors='coerce')
@@ -539,10 +556,14 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
     gap = patient_days.groupby(['p', 'm'])['d'].diff().dt.days
     raw['prov_visit_gap_days_median'] = gap.groupby(patient_days['p']).median().reindex(providers)
 
-    # Step 5: units and paid amount per line against what is usual for the same procedure code
+    # Step 5: units and paid amount per line against what is usual for the same procedure code.
+    # Geometric mean of the line ratios, each limited to 1/RATIO_LIMIT .. RATIO_LIMIT, so that a code billed per
+    # milligram by one provider and per injection by another, or a code with a tiny usual payment, cannot
+    # dominate. Lines paid $0 are left out of the paid ratio.
     code = df['PROC_CD'].astype(str)
+    positive_quantity, positive_paid = quantity.where(quantity > 0), paid.where(paid > 0)
     if mode == 'train':
-        per_provider_code = pd.DataFrame({'q': quantity.to_numpy(), 'a': paid.to_numpy()}).groupby([code.to_numpy(), pid.to_numpy()]).median()
+        per_provider_code = pd.DataFrame({'q': positive_quantity.to_numpy(), 'a': positive_paid.to_numpy()}).groupby([code.to_numpy(), pid.to_numpy()]).median()
         usual = per_provider_code.groupby(level=0).median()                   # median of provider medians
         usual = usual[code.value_counts().reindex(usual.index) >= MIN_CODE_LINES]
         cost_per_unit = (paid.groupby(code.to_numpy()).sum() / quantity.groupby(code.to_numpy()).sum().replace(0, np.nan)).dropna()
@@ -552,8 +573,10 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
             'high_cost_codes': cost_per_unit[cost_per_unit >= cost_per_unit.quantile(0.90)].index.tolist(),
         }
     code_ref = artifacts['provider_code_reference']
-    raw['units_vs_usual_for_code'] = (quantity / code.map(code_ref['usual_units'])).groupby(pid.to_numpy()).mean().reindex(providers)
-    raw['paid_vs_usual_for_code'] = (paid / code.map(code_ref['usual_paid'])).groupby(pid.to_numpy()).mean().reindex(providers)
+    for name, amount, usual_key in (('units_vs_usual_for_code', positive_quantity, 'usual_units'),
+                                    ('paid_vs_usual_for_code', positive_paid, 'usual_paid')):
+        ratio = (amount / code.map(code_ref[usual_key])).clip(1 / RATIO_LIMIT, RATIO_LIMIT)
+        raw[name] = np.exp(np.log(ratio).groupby(pid.to_numpy()).mean()).reindex(providers)
     raw['high_cost_spend_ratio'] = by_provider(paid.where(code.isin(code_ref['high_cost_codes']), 0)) / total_paid.replace(0, np.nan)
     code_use = pd.Series(1, index=pd.MultiIndex.from_arrays([pid.to_numpy(), code.to_numpy()])).groupby(level=[0, 1]).sum()
     raw['proc_code_concentration'] = ((code_use / code_use.groupby(level=0).transform('sum')) ** 2).groupby(level=0).sum().reindex(providers)
@@ -615,10 +638,10 @@ def create_provider_features_df(scoring_df, hotencoding_columns, DATA_ROOT,
         values[feature] = np.log(values[feature].clip(lower=1e-6))
     if mode == 'train':
         values = values.dropna(axis=1, how='all')
-        artifacts['provider_reference'] = _fit_provider_reference(values, peer_group, baseline)
+        artifacts['provider_reference'] = _fit_provider_reference(values, peer_group, baseline, level_features)
         artifacts['provider_reference']['cap'] = pd.Series(
             [Z_CAP_MIX if c in mix_features else Z_CAP for c in values.columns], index=values.columns)
-        artifacts['thresholds'] = {'global': MIN_LEVEL_SHARE}
+        artifacts['thresholds'] = {'global': MIN_LEVEL_MEAN_SHARE}
         artifacts['filtered_cols'] = list(values.columns)
     provider_features = _apply_provider_reference(values, peer_group, lines, artifacts['provider_reference'])
     provider_features.insert(0, provider_id, provider_features.index)
