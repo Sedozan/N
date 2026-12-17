@@ -1,5 +1,13 @@
-lines = train_df[provider_id].astype(str).value_counts()
-n = provider_features[provider_id].astype(str).map(lines)
-rho = provider_features.drop(columns=provider_id).corrwith(n, method="spearman")
-print((rho > 0.5).sum(), "of", len(rho), "features rise with line count")
-print(rho.sort_values(ascending=False).head(15))
+size = np.log1p(n.to_numpy())
+k = int(0.05 * len(size))
+scores = {
+    "IF": -iso_forest.score_samples(provider_features_scaled),
+    "OCSVM": -ocsvm.score_samples(provider_features_scaled),
+    "KMeans": kmeans.transform(provider_features_scaled).min(axis=1),
+}
+for name, s in scores.items():
+    top = np.argsort(-s)[:k]
+    rho = pd.Series(s).corr(pd.Series(size), method="spearman")
+    print(name, "score vs size:", round(rho, 2),
+          "| top 5% median lines:", np.median(n.to_numpy()[top]),
+          "| all:", np.median(n.to_numpy()))
