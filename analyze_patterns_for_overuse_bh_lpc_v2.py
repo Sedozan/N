@@ -377,6 +377,33 @@ print(f"Modifier outliers: {len(mod_outliers):,}")
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC Flag rates by peer group and provider type
+# MAGIC
+# MAGIC Providers flagged / providers scored in each dimension (quantity after quantities at or below the peer median are set aside; the line printed by the quantity scoring call is before that step). A provider type flagged far more often than the rest of its peer group probably belongs in its own group.
+
+# COMMAND ----------
+
+score_tables = {
+    "quantity": (df_all_providers_qty, "qtyproportionzscore"),
+    "procedure": (provider_proccode_counts, "proccodeproportionzscore"),
+    "diagnosis": (df_all_providers_diag, "diagcodeproportionzscore"),
+    "modifier": (df_all_providers_modifiers, "modcodeproportionzscore"),
+}
+provider_groups = pd.DataFrame({"peer_group": df.groupby(provider_id)["peer_group"].first(), "SProv_Type": provider_type})
+group_keys = ["peer_group", "SProv_Type"]
+flag_rates = provider_groups.groupby(group_keys).size().rename("providers").to_frame()
+for name, (table, score) in score_tables.items():
+    scored = provider_groups.loc[table.loc[table[score].notna(), provider_id].unique()].groupby(group_keys).size()
+    flagged = provider_groups.loc[table.loc[table[score] > outlier_threshold, provider_id].unique()].groupby(group_keys).size()
+    flag_rates[name] = (
+        flagged.reindex(flag_rates.index, fill_value=0).astype(str) + "/" + scored.reindex(flag_rates.index, fill_value=0).astype(str)
+    )
+print("Providers flagged / scored, by peer group and provider type:")
+print(flag_rates.to_string())
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## Reservation Benchmarking
 # MAGIC
 # MAGIC Claim-line z of QUANTITY_PAID within RESERVATION_IND x PROC_CD (two groups, Y and N; not a geographic region).
